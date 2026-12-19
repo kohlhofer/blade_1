@@ -1,6 +1,9 @@
 // All-synth WebAudio: engine, wind, SFX and a minimal 132bpm synthwave loop.
 import { clamp } from './util.js';
 
+const BASS16 = [0, null, 0, null, 0, null, 12, null, 0, null, 7, null, 10, null, 12, null];
+const ARP = [12, 15, 19, 24, 19, 15, 12, 7];
+
 export class AudioSys {
   constructor() {
     this.ctx = null;
@@ -167,42 +170,88 @@ export class AudioSys {
   respawn() { this._blip(180, 0.3, 0.15, 'sawtooth'); this._noise(0.3, 'bandpass', 300, 1800, 0.2); }
 
   // ---------------- music ----------------
-  // intensity 0..1.1: opens the lowpass, adds the arp lead over ~0.7
+  // intensity 0..1.1: speed/boost lift, riding on top of the phase energy
   setMusicIntensity(x) { this._mi = x; }
 
+  // The endless run's soundtrack: an autonomous phase cycle — ambient murk,
+  // build, peak, cool, repeat — with a fresh progression per peak and random
+  // phase lengths, so an hour of driving never settles into one loop. Speed
+  // and boost ride on top as a lift within whatever phase is running.
   startMusic() {
     if (!this.ctx || this._musicTimer) return;
-    const bpm = 132, spb = 60 / bpm, step = spb / 2; // 8th notes
+    const bpm = 132, spb = 60 / bpm, step = spb / 4; // 16th notes
     let nextT = this.ctx.currentTime + 0.1;
-    let bar = 0;
-    const bassSeq = [0, 0, 12, 0, 7, 0, 10, 12]; // semitones over root, per 8th
-    const roots = [45, 41, 48, 43]; // A2 F2 C3 G2 (midi)
+    let steps = 0;
     const midi = (m) => 440 * Math.pow(2, (m - 69) / 12);
     this._mi = this._mi == null ? 0.25 : this._mi;
 
+    const PROGS = [
+      [45, 41, 48, 43],  // A F C G
+      [45, 52, 48, 43],  // A E C G
+      [42, 45, 50, 47],  // F# A D B
+      [40, 43, 45, 50],  // E G A D
+    ];
+    const PH = {
+      ambient: { e: 0.12, dur: [55, 105], next: 'build' },
+      build:   { e: 0.5,  dur: [14, 22],  next: 'peak' },
+      peak:    { e: 1.0,  dur: [60, 110], next: 'cool' },
+      cool:    { e: 0.2,  dur: [10, 18],  next: 'ambient' },
+    };
+    let prog = PROGS[Math.floor(Math.random() * PROGS.length)];
+    let phase = 'ambient';
+    let phaseStart = this.ctx.currentTime - 20; // open mid-ambient
+    let phaseDur = 40;
+    let riserAt = 0;
+    const setPhase = (p, now) => {
+      phase = p;
+      phaseStart = now;
+      phaseDur = PH[p].dur[0] + Math.random() * (PH[p].dur[1] - PH[p].dur[0]);
+      if (p === 'build' || p === 'peak') prog = PROGS[Math.floor(Math.random() * PROGS.length)];
+      riserAt = p === 'build' ? now + phaseDur - 6 : 0;
+      if (p === 'cool') this._riser(now, 8, -1);
+    };
+
     const sched = () => {
       const ctx = this.ctx;
-      // filter opens with intensity every scheduler tick
-      this.musicFilter.frequency.setTargetAtTime(500 + 7500 * clamp(this._mi, 0, 1.1), ctx.currentTime, 0.25);
-      while (nextT < ctx.currentTime + 0.25) {
+      const now = ctx.currentTime;
+      if (now - phaseStart > phaseDur) {
+        let nx = PH[phase].next;
+        if (phase === 'ambient' && Math.random() < 0.2) nx = 'peak'; // skip the build sometimes
+        setPhase(nx, now);
+      }
+      const eff = clamp(PH[phase].e + (this._mi || 0) * 0.35, 0, 1.15);
+      if (riserAt && now > riserAt) { this._riser(riserAt, 6, 1); riserAt = 0; }
+      this.musicFilter.frequency.setTargetAtTime(420 + 8200 * clamp(eff, 0, 1.1), now, 0.25);
+      while (nextT < now + 0.25) {
         const t = nextT;
-        const r = roots[bar % 4];
-        const inBar = Math.floor(((t - (nextT - bar * 8 * step)) / step)) % 8;
-        // kick on quarters
-        if (inBar % 2 === 0) this._kick(t);
-        // hat on off-8ths
-        if (inBar % 2 === 1) this._hat(t);
-        // bass 8ths
-        this._bass(t, midi(r - 12 + bassSeq[inBar]), step * 0.9);
-        // pad chord at bar start
-        if (inBar === 0) this._chord(t, midi(r), spb * 8);
-        // arp lead once the race is hot
-        if (this._mi > 0.7) {
-          const arp = [12, 15, 19, 24, 19, 15][inBar];
-          this._lead(t, midi(r + arp), step * 0.8);
+        const s16 = steps % 16;
+        const bar = Math.floor(steps / 16);
+        const r = prog[bar % 4];
+        // pad: the constant bed, brighter and fuller as energy rises
+        if (s16 === 0) this._chord(t, midi(r + 12), spb * 4, eff);
+        // kick: heartbeat under the murk, four-on-the-floor from build up
+        if (eff > 0.5 ? s16 % 4 === 0 : (s16 % 8 === 0 && eff > 0.22)) this._kick(t, eff > 0.5 ? 1 : 0.5);
+        if (eff > 0.75 && (s16 === 4 || s16 === 12)) this._clap(t);
+        // hats: offbeat 8ths at peak, 16th ticks when fully hot
+        if (eff > 0.5 && s16 % 4 === 2) this._hat(t, 1);
+        if (eff > 0.9 && s16 % 2 === 1) this._hat(t, 0.35);
+        // bass: rolling 16ths at peak, long sub under the ambient murk
+        if (eff > 0.5) {
+          const n = BASS16[s16];
+          if (n != null) this._bass(t, midi(r - 12 + n), step * 1.8);
+        } else if (s16 === 0) {
+          this._sub(t, midi(r - 12), spb * 3.6);
+        } else if (eff > 0.3 && s16 % 8 === 0) {
+          this._bass(t, midi(r - 12), step * 3);
+        }
+        // lead: 16th arp at peak, sparse bells in the murk
+        if (eff > 0.7) {
+          this._lead(t, midi(r + 24 + ARP[s16 % 8] + (bar % 2) * 12), step * 1.6);
+        } else if (s16 === 0 || s16 === 6 || s16 === 11) {
+          if (Math.random() < 0.6) this._bell(t, midi(r + 24 + [0, 3, 7, 10][Math.floor(Math.random() * 4)]), 1.1);
         }
         nextT += step;
-        if (inBar === 7) bar++;
+        steps++;
       }
       this._musicTimer = setTimeout(sched, 60);
     };
@@ -223,26 +272,26 @@ export class AudioSys {
 
   stopMusic() { clearTimeout(this._musicTimer); this._musicTimer = null; }
 
-  _kick(t) {
+  _kick(t, g = 1) {
     const ctx = this.ctx;
     const o = ctx.createOscillator(); o.type = 'sine';
     o.frequency.setValueAtTime(120, t);
     o.frequency.exponentialRampToValueAtTime(38, t + 0.11);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.9, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
-    o.connect(g).connect(this.musicBus);
+    const gn = ctx.createGain();
+    gn.gain.setValueAtTime(0.9 * g, t);
+    gn.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+    o.connect(gn).connect(this.musicBus);
     o.start(t); o.stop(t + 0.2);
   }
 
-  _hat(t) {
+  _hat(t, g = 1) {
     const ctx = this.ctx;
     const src = ctx.createBufferSource(); src.buffer = this.noiseBuf;
     const f = ctx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 7000;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.16, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
-    src.connect(f).connect(g).connect(this.musicBus);
+    const gn = ctx.createGain();
+    gn.gain.setValueAtTime(0.16 * g, t);
+    gn.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
+    src.connect(f).connect(gn).connect(this.musicBus);
     src.start(t); src.stop(t + 0.08);
   }
 
@@ -260,19 +309,70 @@ export class AudioSys {
     o.start(t); o.stop(t + dur + 0.05);
   }
 
-  _chord(t, root, dur) {
+  _chord(t, root, dur, eff = 0.5) {
     const ctx = this.ctx;
+    const e = clamp(eff, 0, 1.1);
     [0, 3, 7, 12].forEach((iv, i) => {
       const o = ctx.createOscillator(); o.type = 'sawtooth';
       o.frequency.value = root * 2 * Math.pow(2, iv / 12);
       o.detune.value = (i - 1.5) * 6;
-      const f = ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 1600;
+      const f = ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 900 + 2600 * e;
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(0.055, t + dur * 0.25);
+      g.gain.linearRampToValueAtTime(0.03 + 0.045 * e, t + dur * 0.25);
       g.gain.linearRampToValueAtTime(0.0001, t + dur);
       o.connect(f).connect(g).connect(this.musicBus);
       o.start(t); o.stop(t + dur + 0.1);
     });
+  }
+
+  // long sine sub under the ambient murk
+  _sub(t, freq, dur) {
+    const ctx = this.ctx;
+    const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = freq;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.3, t + dur * 0.3);
+    g.gain.linearRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(this.musicBus);
+    o.start(t); o.stop(t + dur + 0.05);
+  }
+
+  // sparse bell pluck for the ambient phases
+  _bell(t, freq, dur) {
+    const ctx = this.ctx;
+    const o = ctx.createOscillator(); o.type = 'triangle'; o.frequency.value = freq;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.06, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g).connect(this.musicBus);
+    o.start(t); o.stop(t + dur + 0.05);
+  }
+
+  _clap(t) {
+    const ctx = this.ctx;
+    const src = ctx.createBufferSource(); src.buffer = this.noiseBuf;
+    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1900; f.Q.value = 1.2;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.22, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+    src.connect(f).connect(g).connect(this.musicBus);
+    src.start(t); src.stop(t + 0.2);
+  }
+
+  // noise sweep: up into a build (dir 1), down out of a peak (dir -1)
+  _riser(t, dur, dir) {
+    const ctx = this.ctx;
+    const src = ctx.createBufferSource(); src.buffer = this.noiseBuf; src.loop = true;
+    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = 1.4;
+    f.frequency.setValueAtTime(dir > 0 ? 300 : 6000, t);
+    f.frequency.exponentialRampToValueAtTime(dir > 0 ? 7000 : 300, t + dur);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.12, t + dur * 0.8);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    src.connect(f).connect(g).connect(this.musicBus);
+    src.start(t); src.stop(t + dur + 0.1);
   }
 }

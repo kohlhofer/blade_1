@@ -74,6 +74,7 @@ export class StreamTrack {
       headingT: 0,            // mean-reversion target azimuth
       grade: 0,
       roll: 0, rollLen: 1, rollLeft: 0,   // crest/dip pulse state
+      wFrom: 21, wTarget: 21, wCur: 21, wTrans: 200, wHold: 600, wLeft: 0,
       rnd: mulberry32(this.seed),
       up: new THREE.Vector3(0, 1, 0),
     };
@@ -220,7 +221,23 @@ export class StreamTrack {
     g.y += (g.grade / nrm) * DS;
     g.z += (sn / nrm) * DS;
 
-    const w = (15 - 6.5 * smoothstep(0, 1, (Math.abs(g.kappa) - 0.004) / 0.008)) * 1.4;
+    // width sets: a fixed width held for a while, highway-style eased
+    // transitions between them — narrow gorges, two-lane runs, wide boulevards
+    if (g.wLeft <= 0) {
+      g.wFrom = g.wCur;
+      const pool = [15, 19, 23, 27, 21];
+      let nxt = pool[Math.floor(g.rnd() * pool.length)];
+      if (nxt === g.wCur) nxt = pool[(Math.floor(g.rnd() * pool.length) + 1) % pool.length];
+      g.wTarget = nxt;
+      g.wTrans = 130 + g.rnd() * 140;
+      g.wHold = 450 + g.rnd() * 950;
+      g.wLeft = g.wTrans + g.wHold;
+    }
+    const elapsed = (g.wTrans + g.wHold) - g.wLeft;
+    g.wLeft -= DS;
+    const wBlend = smoothstep(0, 1, clamp(elapsed / g.wTrans, 0, 1));
+    g.wCur = g.wFrom + (g.wTarget - g.wFrom) * wBlend;
+    const w = g.wCur;
     return { x: g.x, y: g.y, z: g.z, tx: c / nrm, ty: g.grade / nrm, tz: sn / nrm, kappa: g.kappa, w };
   }
 
@@ -323,6 +340,24 @@ export class StreamTrack {
         if (j >= 0 && j < n) acc += clamp(this.curv[j] * 58, -0.95, 0.95);
       }
       this.bank[i] = acc / (2 * W + 1);
+    }
+
+    // ---- bank the frame: roll up/right around the tangent so deck, rails
+    // and ship lean into the corner like a real circuit. Looping and vertical
+    // sections keep their gravity frame — the roll fades out there.
+    for (let a = finB; a < uptoB; a++) {
+      const i = slot(a);
+      if (i < 0 || i >= n) continue;
+      const phi = this.bank[i] * (1 - smoothstep(0.35, 0.65, Math.abs(this.tan[i].y)));
+      if (Math.abs(phi) < 1e-4) continue;
+      const c = Math.cos(phi), s = Math.sin(phi);
+      const up = this.up[i], right = this.right[i];
+      const nu = up.clone().addScaledVector(right, s);
+      const nr = right.clone().addScaledVector(up, -s);
+      up.copy(nu).normalize();
+      right.copy(nr).normalize();
+      _m.makeBasis(right, up, this.tan[i]);
+      this.quat[i].setFromRotationMatrix(_m);
     }
 
     // ---- brake warning: strongest |curv| 30-110 m ahead

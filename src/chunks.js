@@ -17,10 +17,12 @@ import {
   cityVert, cityFrag, adVert, adFrag, holoVert, holoFrag,
   fogColorUniform, FOG_DENSITY, GRID_Y, bannerTexture,
   makeLightUniforms, LIGHT_SLOTS, STRIP_SLOTS, radialTexture, makeConeGlowMat,
-  makeShaftMat,
+  makeShaftMat, skirtFrag,
 } from './world.js';
 
 const WALL_H = 1.35;
+const DECK_M = 2.4;           // deck margin outside the rails: the inset verge
+const SKIRT_H = 3.4;          // fascia depth under the deck edge
 const BCELL = 96;              // building threat-hash cell (m)
 const _m4 = new THREE.Matrix4();
 const _q = new THREE.Quaternion();
@@ -52,6 +54,11 @@ export class ChunkFactory {
       transparent: true, side: THREE.DoubleSide, fog: false, depthWrite: false,
     });
     this.wallMat.uniforms.uFogDensity.value = 0.0010;
+    this.skirtMat = new THREE.ShaderMaterial({
+      vertexShader: trackVert, fragmentShader: skirtFrag,
+      uniforms: { ...fog() },
+      side: THREE.DoubleSide, fog: false,
+    });
     this.padMat = new THREE.ShaderMaterial({
       vertexShader: trackVert, fragmentShader: padFrag,
       uniforms: { uTime: { value: 0 }, ...fog() },
@@ -222,16 +229,45 @@ export class ChunkFactory {
     if (solidRanges.length) {
       const surfGeo = keepGeo(this._ribbon(chunk, solidRanges,
         (c, i) => {
-          const p = c.pos[i], r = c.right[i], w = c.width[i] / 2;
+          const p = c.pos[i], r = c.right[i], w = c.width[i] / 2 + DECK_M;
           return [p.clone().addScaledVector(r, -w), p.clone().addScaledVector(r, w)];
         },
-        (c, i) => [sAt(i), -1, sAt(i), 1],
+        (c, i) => {
+          // uv ±1 lands on the rail line; the deck edge (and its verge) runs
+          // past it, so the shader can paint outside the rails
+          const k = (c.width[i] / 2 + DECK_M) / (c.width[i] / 2);
+          return [sAt(i), -k, sAt(i), k];
+        },
         [
           (c, i) => [c.curv[i], c.curv[i]],
           (c, i) => [c.warn[i], c.warn[i]],
         ]
       ));
       add(new THREE.Mesh(surfGeo, this.surfMat));
+
+      // fascia + underside: the deck reads as a solid structure from
+      // trackside cams instead of a paper ribbon
+      for (const side of [-1, 1]) {
+        const skirtGeo = keepGeo(this._ribbon(chunk, solidRanges,
+          (c, i) => {
+            const p = c.pos[i], r = c.right[i], u = c.up[i], w = c.width[i] / 2 + DECK_M;
+            const top = p.clone().addScaledVector(r, side * w);
+            return [top, top.clone().addScaledVector(u, -SKIRT_H)];
+          },
+          (c, i) => [sAt(i), 1, sAt(i), 0]
+        ));
+        add(new THREE.Mesh(skirtGeo, this.skirtMat));
+      }
+      const botGeo = keepGeo(this._ribbon(chunk, solidRanges,
+        (c, i) => {
+          const p = c.pos[i], r = c.right[i], u = c.up[i], w = c.width[i] / 2 + DECK_M;
+          const l = p.clone().addScaledVector(r, -w).addScaledVector(u, -SKIRT_H);
+          const rr = p.clone().addScaledVector(r, w).addScaledVector(u, -SKIRT_H);
+          return [l, rr];
+        },
+        (c, i) => [sAt(i), 0, sAt(i), 0]
+      ));
+      add(new THREE.Mesh(botGeo, this.skirtMat));
 
       for (const side of [-1, 1]) {
         const wallGeo = keepGeo(this._ribbon(chunk, solidRanges,

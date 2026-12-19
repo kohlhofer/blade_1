@@ -183,6 +183,10 @@ export const trackFrag = `
     base += vec3(0.45, 0.85, 0.95) * edge * 0.95;
     float edge2 = smoothstep(0.985, 1.0, abs(vUv.y));
     base += vec3(1.0, 0.30, 0.18) * edge2 * 0.65;
+    // verge outside the rails: darker service board with a sodium line
+    float verge = smoothstep(0.98, 1.03, abs(vUv.y));
+    base *= 1.0 - 0.38 * verge;
+    base += vec3(0.50, 0.24, 0.10) * smoothstep(0.014, 0.0, abs(abs(vUv.y) - 1.06)) * 0.6;
     // corridor lights grazing the ribbon from the wall edges
     for (int i = 0; i < 10; i++) {
       if (uLI[i] < 0.01) continue;
@@ -212,6 +216,22 @@ export const trackFrag = `
       }
     }
     gl_FragColor = vec4(applyFog(base, vWorld), 1.0);
+  }`;
+
+// fascia under the deck edge: gives the ribbon substance from trackside cams
+export const skirtFrag = `
+  varying vec2 vUv; varying vec3 vWorld;
+  ${FOG_GLSL}
+  void main() {
+    vec3 col = vec3(0.060, 0.052, 0.045);
+    float grime = fract(sin(dot(floor(vWorld.xz * 0.9) + floor(vWorld.y * 0.7), vec2(12.9898, 78.233))) * 43758.5453);
+    col *= 0.72 + 0.5 * grime;
+    float rib = step(0.5, fract(vUv.x / 9.0));
+    col *= 0.86 + 0.14 * rib;
+    // sodium lip catching the deck edge, faint street glow under the fascia
+    col += vec3(0.62, 0.30, 0.12) * smoothstep(0.88, 0.985, vUv.y) * 0.6;
+    col += vec3(0.55, 0.24, 0.09) * smoothstep(0.25, 0.0, vUv.y) * 0.35;
+    gl_FragColor = vec4(applyFog(col, vWorld), 1.0);
   }`;
 
 export const wallFrag = `

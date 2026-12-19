@@ -900,7 +900,7 @@ export class World {
           vec3 prev = texture2D(tPrev, vUv).rgb;
           // radial mask: the centre of frame (ship, road) stays sharp and the
           // periphery carries the streak — a speed vignette, not a smear
-          float w = uMix * smoothstep(0.18, 0.62, length(vUv - 0.5));
+          float w = uMix * smoothstep(0.14, 0.5, length(vUv - 0.5));
           gl_FragColor = vec4(mix(col, prev, w), 1.0);
         }`,
       depthTest: false, depthWrite: false,
@@ -1446,15 +1446,15 @@ export class World {
     }
     // ---- temporal motion blur ----
     const snB = player ? player.speedNorm : 0;
-    const T = 0.015 + 0.09 * clamp(snB, 0, 1.1) + 0.08 * this._boostGlow;
-    const bw = this._blurWarm > 0 ? Math.min(Math.exp(-dt / T), 0.9) : 0;
+    const T = 0.02 + 0.13 * clamp(snB, 0, 1.1) + 0.10 * this._boostGlow;
+    const bw = this._blurWarm > 0 ? Math.min(Math.exp(-dt / T), 0.92) : 0;
     this._blurWarm = (this._blurWarm || 0) + 1;
     this.renderer.setRenderTarget(this._blurA);
     this.renderer.render(this.scene, this.camera);
     this._blendMat.uniforms.tCur.value = this._blurA.texture;
     this._blendMat.uniforms.tPrev.value = this._blurPrev.texture;
     this._blendMat.uniforms.uMix.value = bw;
-    this._blendMat.uniforms.uRadial.value = 0.35 * this._boostGlow;
+    this._blendMat.uniforms.uRadial.value = 0.45 * this._boostGlow;
     this._blurQuad.material = this._blendMat;
     this.renderer.setRenderTarget(this._blurOut);
     this.renderer.render(this._blurScene, this._blurCam);

@@ -544,11 +544,25 @@ export class ChunkFactory {
         // the corner
         const fw = fnx !== 0 ? b.d : b.w;
         if (fw < 12) continue;
-        let w = Math.min(18 + rnd() * 18, fw - 6);
-        const h = Math.min(8 + rnd() * 8, Math.max(5, b.h * 0.38));
+        let w, h, yC;
         const px = b.x + fnx * (hw + 1.4);
         const pz = b.z + fnz * (hd + 1.4);
-        const yC = b.yC + b.h * 0.3;
+        // archetypes: a landscape ad, a tower running up the face, or a
+        // marquee band near the top — the dot matrix reads at any aspect
+        const roll = rnd();
+        if (roll < 0.26 && b.h > 55) {
+          w = Math.min(5.5 + rnd() * 4, fw - 5);
+          h = b.h * (0.5 + rnd() * 0.32);
+          yC = b.yC - b.h / 2 + 3 + h / 2;   // foot near the street
+        } else if (roll < 0.42 && fw > 30) {
+          w = fw - 6 - rnd() * 8;
+          h = 4 + rnd() * 3;
+          yC = b.yC + b.h * (0.22 + rnd() * 0.16);
+        } else {
+          w = Math.min(18 + rnd() * 18, fw - 6);
+          h = Math.min(8 + rnd() * 8, Math.max(5, b.h * 0.38));
+          yC = b.yC + b.h * 0.3;
+        }
         // corner guard: blocks overlap each other in this city, so a sign
         // edge can still land inside a neighbour — halve once, else drop it
         const tanx = fnz, tanz = -fnx;

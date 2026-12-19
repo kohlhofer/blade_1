@@ -18,7 +18,7 @@ import {
   cityVert, cityFrag, adVert, adFrag, holoVert, holoFrag,
   fogColorUniform, FOG_DENSITY, GRID_Y, bannerTexture,
   makeLightUniforms, LIGHT_SLOTS, STRIP_SLOTS, radialTexture, makeConeGlowMat,
-  makeShaftMat, skirtFrag, makeAdGlowMat, adStyleInfo,
+  makeShaftMat, skirtFrag, makeAdGlowMat, adStyleInfo, HOLO_GEOS,
 } from './world.js';
 
 const WALL_H = 1.35;
@@ -633,34 +633,29 @@ export class ChunkFactory {
       }
     }
 
-    // ---- holograms: one over the ribbon, sometimes one over the city
+    // ---- holograms: solid 3D projections — one over the ribbon, often one
+    // over the city; big and bright enough to read as landmarks
     {
-      const holos = [];
-      const dummy = new THREE.Object3D();
+      const spawn = (pos, sz) => {
+        const m = new THREE.Mesh(
+          HOLO_GEOS[Math.floor(rnd() * HOLO_GEOS.length)], this.holoMat);
+        m.position.copy(pos);
+        m.rotation.y = rnd() * Math.PI;
+        m.scale.setScalar(sz);
+        m.frustumCulled = false;
+        add(m);
+      };
       const mid = CHUNK_ST >> 1;
-      dummy.position.copy(chunk.pos[mid]).add(new THREE.Vector3(0, 24 + rnd() * 16, 0));
-      dummy.rotation.set(0, rnd() * Math.PI, 0);
-      const sz = 14 + rnd() * 14;
-      dummy.scale.set(sz, sz, 1);
-      dummy.updateMatrix();
-      holos.push(dummy.matrix.clone());
-      if (rnd() < 0.35) {
+      spawn(chunk.pos[mid].clone().add(new THREE.Vector3(0, 26 + rnd() * 18, 0)),
+        16 + rnd() * 12);
+      if (rnd() < 0.5) {
         const i = Math.floor(rnd() * CHUNK_ST);
         const off = 120 + rnd() * 260;
         const side = rnd() < 0.5 ? 1 : -1;
-        dummy.position.copy(chunk.pos[i])
-          .addScaledVector(chunk.right[i], side * off)
-          .setY(GRID_Y + 70 + rnd() * 100);
-        dummy.rotation.set(0, rnd() * Math.PI, 0);
-        dummy.scale.setScalar(14 + rnd() * 14);
-        dummy.updateMatrix();
-        holos.push(dummy.matrix.clone());
+        const p = chunk.pos[i].clone().addScaledVector(chunk.right[i], side * off);
+        p.y = GRID_Y + 70 + rnd() * 100;
+        spawn(p, 18 + rnd() * 14);
       }
-      const inst = new THREE.InstancedMesh(this.planeGeo, this.holoMat, holos.length);
-      holos.forEach((m, i) => inst.setMatrixAt(i, m));
-      inst.instanceMatrix.needsUpdate = true;
-      inst.frustumCulled = false;
-      add(inst);
     }
 
     // ---- real city lights: one or two sources per chunk at street level
@@ -1023,7 +1018,8 @@ export class ChunkFactory {
     for (const S of rec.strips || []) S.mat.dispose();
     rec.group.traverse((o) => {
       if ((o.isMesh || o.isInstancedMesh) && o.geometry &&
-        o.geometry !== this.boxGeo && o.geometry !== this.planeGeo && o.geometry !== this.coneGeo) {
+        o.geometry !== this.boxGeo && o.geometry !== this.planeGeo && o.geometry !== this.coneGeo &&
+        !HOLO_GEOS.includes(o.geometry)) {
         o.geometry.dispose();
       }
     });

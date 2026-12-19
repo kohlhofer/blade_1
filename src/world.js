@@ -768,37 +768,60 @@ export function adStyleInfo(x, y, z) {
   return mix3([1.0, 0.5, 0.12], [0.15, 0.75, 0.65], ((s * 3) % 1) >= 0.5 ? 1 : 0);
 }
 
-// ---- holograms: additive floating projections ----
+// ---- holograms: additive 3D projections. Solid low-poly forms (faceted
+// globe, knot, ring) with a fresnel rim, world-space scanlines, hover jitter
+// and a per-instance spin — true volume, readable from every angle.
+export const HOLO_GEOS = [
+  new THREE.IcosahedronGeometry(1, 0),
+  new THREE.TorusKnotGeometry(0.72, 0.2, 96, 10, 2, 3),
+  new THREE.TorusGeometry(0.8, 0.2, 8, 28),
+];
+
 export const holoVert = `
-  varying vec2 vUv; varying vec2 vSeed;
+  uniform float uTime;
+  varying vec3 vN; varying vec3 vW; varying vec2 vSeed;
+  float h11(float x) { return fract(sin(x * 127.1) * 43758.5453); }
   void main() {
-    vUv = uv;
-    vSeed = vec2(instanceMatrix[3].x + instanceMatrix[3].y * 3.7, instanceMatrix[3].z);
-    vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+    // per-form seed from the mesh translation: stable, no instancing needed
+    vec3 t = modelMatrix[3].xyz;
+    vSeed = vec2(t.x + t.y * 3.7, t.z);
+    float s = h11(vSeed.x + vSeed.y * 1.7);
+    float ang = uTime * (0.25 + s * 0.5) + s * 6.283;
+    float ca = cos(ang), sa = sin(ang);
+    mat2 rot = mat2(ca, -sa, sa, ca);
+    vec3 p = position;
+    vec3 n = normal;
+    p.xz = rot * p.xz;
+    n.xz = rot * n.xz;
+    // hover jitter: vertices shear sideways in slow bands and the whole form
+    // bobs, like a beam that never quite locks
+    p.x += sin(p.y * 5.0 + uTime * 2.6 + s * 9.0) * 0.035;
+    p.y += sin(uTime * 0.7 + s * 6.0) * 0.02;
+    vec4 wp = modelMatrix * vec4(p, 1.0);
+    vW = wp.xyz;
+    vN = normalize(mat3(modelMatrix) * n);
     gl_Position = projectionMatrix * viewMatrix * wp;
   }`;
 
 export const holoFrag = `
-  varying vec2 vUv; varying vec2 vSeed;
   uniform float uTime;
+  varying vec3 vN; varying vec3 vW; varying vec2 vSeed;
   float hash21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
   void main() {
     float s = hash21(vSeed * 3.3);
     float t = uTime;
-    vec2 uv = vUv;
-    uv.y += sin(t * 24.0 + s * 30.0) * 0.004; // hover jitter
-    vec2 q = uv - 0.5;
-    // projections barely hold together in the smog: faint, one hue family
-    vec3 hc = mix(vec3(0.25, 0.75, 0.70), vec3(0.85, 0.30, 0.25), step(0.5, fract(s * 6.0)));
-    // abstract creature: body + trailing arcs
-    float body = smoothstep(0.15, 0.12, length(vec2(q.x * 1.7, (q.y - 0.13) * 1.15)));
-    float arc = smoothstep(0.02, 0.0, abs(length(q - vec2(0.0, -0.06)) - 0.2 - 0.03 * sin(t * 2.0 + s * 9.0))) * step(q.y, 0.02);
-    // emitter cone from the base
-    float cone = smoothstep(0.3, 0.02, abs(q.x + (q.y + 0.5) * 0.22)) * step(-0.5, q.y) * step(q.y, -0.2) * 0.55;
-    float scan = 0.75 + 0.25 * sin(uv.y * 160.0 - t * 8.0);
-    float flick = 0.8 + 0.2 * hash21(vec2(floor(t * 12.0), s * 7.0));
-    vec3 col = hc * (body * 0.85 + arc * 1.1 + cone) * scan * flick * 0.45;
-    gl_FragColor = vec4(col, 1.0);
+    vec3 V = normalize(cameraPosition - vW);
+    vec3 N = normalize(vN);
+    // fresnel rim: the silhouette of the form carries the light
+    float fres = pow(1.0 - abs(dot(N, V)), 1.7);
+    vec3 hc = mix(vec3(0.25, 0.85, 0.80), vec3(0.95, 0.35, 0.30), step(0.5, fract(s * 6.0)));
+    float scan = 0.62 + 0.38 * sin(vW.y * 13.0 - t * 8.0);
+    float flick = 0.82 + 0.18 * hash21(vec2(floor(t * 12.0), s * 7.0));
+    // a dropout band climbs the form every few seconds
+    float drop = 1.0 - 0.55 * smoothstep(0.06, 0.0, abs(fract(vW.y * 0.05 + t * 0.11 + s) - 0.5) - 0.02);
+    float a = (0.14 + fres * 1.55) * scan * flick * drop;
+    a *= smoothstep(1100.0, 300.0, length(vW - cameraPosition));
+    gl_FragColor = vec4(hc * a * 1.7, 1.0);
   }`;
 
 const trailFrag = `

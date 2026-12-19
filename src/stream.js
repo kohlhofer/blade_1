@@ -26,12 +26,7 @@ const GEN_CTX = 200;          // extra metres generated past the ensure target
 const FIN_B_ST = 160;         // stations: bank/warn finalisation margin (200 m)
 const FIN_V_ST = 1200;        // stations: speed-profile finalisation margin (1500 m)
 const TRIM_BEHIND = 450;      // stations kept behind the ship before trimming
-const LATG = 28;              // lateral-g ceiling for the speed profile; the
-                              // ship's real grip budget (bank + pods) lands
-                              // near 31-33 at hairpin banks, so targeting 33
-                              // arrives exactly at the ceiling and any
-                              // perturbation scrubs into the wall
-const PROF_MULT = 0.965;
+const PROF_MULT = 1.16;
 const KR = 0.00014;           // curvature change rate limit (per metre)
 const HIST_CELL = 128;        // metres, building-clearance history hash
 
@@ -358,9 +353,12 @@ export class StreamTrack {
         if (i < 0 || i >= n) continue;
         if (Math.abs(this.tan[i].y) > 0.35) { this.vprof[i] = vmax; continue; }
         const kk = Math.max(Math.abs(this.curv[i]), 1e-4);
-        this.vprof[i] = clamp(Math.sqrt(LATG / kk), 45, vmax);
+        // aim just under the ship's own grip governor at this station (bank +
+        // pods, hands-off included) so the AI arrives committed, not scrubbing
+        const avail = 22 * Math.abs(Math.sin(this.bank[i])) + 27 * 0.95;
+        this.vprof[i] = clamp(Math.sqrt(avail * 0.93 / kk), 45, vmax);
       }
-      const brakeA = 9.5, accelA = 17;
+      const brakeA = 20, accelA = 60;
       // grade-aware feasibility: a descent lengthens the braking distance
       // (gravity adds to the ship), a climb eats thrust — both were feeding
       // overshoots into corners and stall-outs out of them once the rollers

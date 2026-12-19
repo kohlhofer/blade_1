@@ -3,7 +3,7 @@ import { clamp, wrapAngle } from './util.js';
 
 // Ship classes: stat trade-offs
 export const SHIP_CLASSES = [
-  { id: 'velocita', name: 'VELOCITÀ', blurb: 'Balanced anti-grav racer', vmax: 168, accel: 62, steer: 1.0, grip: 1.0 },
+  { id: 'velocita', name: 'VELOCITÀ', blurb: 'Balanced anti-grav racer', vmax: 200, accel: 88, steer: 1.0, grip: 1.0 },
   { id: 'freccia', name: 'FRECCIA', blurb: 'Top speed, lazy turn-in', vmax: 187, accel: 55, steer: 0.9, grip: 0.92 },
   { id: 'punta', name: 'PUNTA', blurb: 'Knife-edge grip and agility', vmax: 160, accel: 67, steer: 1.16, grip: 1.3 },
 ];
@@ -156,12 +156,12 @@ export class Ship {
       if (demand > 1) {
         const sd = Math.sign(fr.curv);
         // heavy impacts rattle the pods: grip ceiling drops for a moment
-        const avail = (G * Math.sin(Math.abs(fr.bank)) + this.cls.grip * 21) * (this.gripPenT > 0 ? 0.72 : 1);
+        const avail = (G * Math.sin(Math.abs(fr.bank)) + this.cls.grip * 27) * (this.gripPenT > 0 ? 0.72 : 1);
         // steering into the corner loads the hull into the arc: real ceiling
         // bonus for piloting, zero for hands-off
         const steerInto = clamp(-this.yaw * fr.curv * 300, 0, 1);
         // no steer input: pods can't vector thrust, ceiling drops hard
-        const active = Math.abs(ctrl.steer) > 0.1 ? 1 : 0.85;
+        const active = Math.abs(ctrl.steer) > 0.1 ? 1 : 0.95;
         const cap = Math.sqrt(avail / demand) * Math.abs(this.vf) * (1 + 0.2 * steerInto) * active;
         if (this.vf > cap) {
           const over = this.vf - cap;

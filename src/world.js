@@ -863,6 +863,59 @@ export class World {
     this.depthMat = new THREE.MeshDepthMaterial();
     this.shaftU = makeShaftUniforms();
 
+    // temporal motion blur: the scene renders to a target, then one pass
+    // feedback-blends the previous frame in (weight from speed and boost,
+    // plus a radial kick) before a plain copy to screen. Both passes are
+    // raw copies, so display-space values pass through untouched — no
+    // thresholding, no veil, unlike the bloom composer this replaced.
+    const rtOpts = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter };
+    this._blurA = new THREE.WebGLRenderTarget(1, 1, rtOpts);
+    this._blurA.samples = 4;
+    this._blurOut = new THREE.WebGLRenderTarget(1, 1, rtOpts);
+    this._blurPrev = new THREE.WebGLRenderTarget(1, 1, rtOpts);
+    this._blurScene = new THREE.Scene();
+    this._blurQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), null);
+    this._blurScene.add(this._blurQuad);
+    this._blurCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this._blendMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tCur: { value: null }, tPrev: { value: null },
+        uMix: { value: 0 }, uRadial: { value: 0 },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+      fragmentShader: `
+        varying vec2 vUv;
+        uniform sampler2D tCur, tPrev; uniform float uMix, uRadial;
+        void main() {
+          vec3 col = texture2D(tCur, vUv).rgb;
+          if (uRadial > 0.001) {
+            // radial smear from the frame centre: the boost punch
+            vec2 dir = (vUv - 0.5) * uRadial * 0.08;
+            vec3 acc = col;
+            for (int i = 1; i <= 6; i++) acc += texture2D(tCur, vUv - dir * (float(i) / 6.0)).rgb;
+            col = acc / 7.0;
+          }
+          vec3 prev = texture2D(tPrev, vUv).rgb;
+          // radial mask: the centre of frame (ship, road) stays sharp and the
+          // periphery carries the streak — a speed vignette, not a smear
+          float w = uMix * smoothstep(0.18, 0.62, length(vUv - 0.5));
+          gl_FragColor = vec4(mix(col, prev, w), 1.0);
+        }`,
+      depthTest: false, depthWrite: false,
+    });
+    this._copyMat = new THREE.ShaderMaterial({
+      uniforms: { tDiffuse: { value: null } },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+      fragmentShader: `
+        varying vec2 vUv; uniform sampler2D tDiffuse;
+        void main() { gl_FragColor = vec4(texture2D(tDiffuse, vUv).rgb, 1.0); }`,
+      depthTest: false, depthWrite: false,
+    });
+
     this.time = 0;
     this.shakeAmp = 0;
     this.wallFlash = 0;
@@ -1391,7 +1444,25 @@ export class World {
         this.renderer.setRenderTarget(null);
       }
     }
+    // ---- temporal motion blur ----
+    const snB = player ? player.speedNorm : 0;
+    const T = 0.015 + 0.09 * clamp(snB, 0, 1.1) + 0.08 * this._boostGlow;
+    const bw = this._blurWarm > 0 ? Math.min(Math.exp(-dt / T), 0.9) : 0;
+    this._blurWarm = (this._blurWarm || 0) + 1;
+    this.renderer.setRenderTarget(this._blurA);
     this.renderer.render(this.scene, this.camera);
+    this._blendMat.uniforms.tCur.value = this._blurA.texture;
+    this._blendMat.uniforms.tPrev.value = this._blurPrev.texture;
+    this._blendMat.uniforms.uMix.value = bw;
+    this._blendMat.uniforms.uRadial.value = 0.35 * this._boostGlow;
+    this._blurQuad.material = this._blendMat;
+    this.renderer.setRenderTarget(this._blurOut);
+    this.renderer.render(this._blurScene, this._blurCam);
+    const btmp = this._blurPrev; this._blurPrev = this._blurOut; this._blurOut = btmp;
+    this._copyMat.uniforms.tDiffuse.value = this._blurPrev.texture;
+    this._blurQuad.material = this._copyMat;
+    this.renderer.setRenderTarget(null);
+    this.renderer.render(this._blurScene, this._blurCam);
   }
 
   _updateTrail(t, fade, dt) {
@@ -1498,6 +1569,8 @@ export class World {
     const w = innerWidth, h = innerHeight;
     this.renderer.setSize(w, h);
     if (this.depthRT) this.depthRT.setSize(w, h);
+    const pr = this.renderer.getPixelRatio();
+    for (const rt of [this._blurA, this._blurOut, this._blurPrev]) rt.setSize(w * pr, h * pr);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
   }

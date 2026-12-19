@@ -375,8 +375,8 @@ const gridFrag = `
     for (int i = 0; i < 8; i++) {
       if (uAP[i].w < 0.01) continue;
       vec3 ld = uAP[i].xyz - vWorld;
-      float att = uAP[i].w / (1.0 + dot(ld, ld) * 0.0006);
-      col += uAC[i] * att * 0.45;
+      float att = uAP[i].w / (1.0 + dot(ld, ld) * 0.00025);
+      col += uAC[i] * att * 0.55;
     }
     col = applyFog(col, vWorld);
     // fade the far grid into the sky's horizon glow so there is no seam:
@@ -560,9 +560,9 @@ export const cityFrag = `
         if (uAP[i].w < 0.01) continue;
         vec3 ld = uAP[i].xyz - vWorld;
         float dist = length(ld);
-        float att = uAP[i].w / (1.0 + dist * dist * 0.0007);
+        float att = uAP[i].w / (1.0 + dist * dist * 0.00025);
         float nd = max(dot(n, ld / dist), 0.0);
-        col += uAC[i] * att * nd * 0.5;
+        col += uAC[i] * att * nd * 0.55;
       }
       // podium band at the street end: heavier concrete, shadowed top edge
       float pod = 1.0 - smoothstep(14.0, 26.0, vWorld.y - ${GRID_Y}.0);
@@ -719,6 +719,7 @@ export function makeAdGlowMat() {
       }`,
     fragmentShader: `
       uniform float uTime;
+      uniform float uFogDensity;
       varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
       void main() {
         // the panel occupies the middle 1/2.6 of this halo quad
@@ -727,10 +728,13 @@ export function makeAdGlowMat() {
         float halo = 0.3 * exp(-length(vUv - 0.5) * 3.5);
         float fl = 0.85 + 0.15 * sin(uTime * 7.0 + vW.x * 0.5 + vW.y * 0.3);
         float fd = length(vW - cameraPosition);
-        float a = (g + halo) * fl * smoothstep(900.0, 200.0, fd) * 1.45;
+        // the murk eats the halo on a softer curve than the panel: present
+        // through mid distance, dissolved before it could stack over the city
+        float tr = exp(-pow(fd * uFogDensity, 2.0));
+        float a = (g + halo) * fl * tr * 1.45;
         gl_FragColor = vec4(vCol * a, 1.0);
       }`,
-    uniforms: { uTime: { value: 0 } },
+    uniforms: { uTime: { value: 0 }, uFogDensity: { value: FOG_DENSITY * 0.85 } },
     transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
     side: THREE.DoubleSide, fog: false,
   });
@@ -779,13 +783,12 @@ export const HOLO_GEOS = [
 
 export const holoVert = `
   uniform float uTime;
-  varying vec3 vN; varying vec3 vW; varying vec2 vSeed;
-  float h11(float x) { return fract(sin(x * 127.1) * 43758.5453); }
+  uniform float uSeed;
+  varying vec3 vN; varying vec3 vW;
   void main() {
-    // per-form seed from the mesh translation: stable, no instancing needed
-    vec3 t = modelMatrix[3].xyz;
-    vSeed = vec2(t.x + t.y * 3.7, t.z);
-    float s = h11(vSeed.x + vSeed.y * 1.7);
+    // uSeed is computed once in JS (holoStyle) and fed to the form, its halo
+    // and the street spill: the three can never disagree about hue
+    float s = uSeed;
     float ang = uTime * (0.25 + s * 0.5) + s * 6.283;
     float ca = cos(ang), sa = sin(ang);
     mat2 rot = mat2(ca, -sa, sa, ca);
@@ -805,10 +808,11 @@ export const holoVert = `
 
 export const holoFrag = `
   uniform float uTime;
-  varying vec3 vN; varying vec3 vW; varying vec2 vSeed;
+  uniform float uSeed;
+  varying vec3 vN; varying vec3 vW;
   float hash21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
   void main() {
-    float s = hash21(vSeed * 3.3);
+    float s = uSeed;
     float t = uTime;
     vec3 V = normalize(cameraPosition - vW);
     vec3 N = normalize(vN);
@@ -821,29 +825,31 @@ export const holoFrag = `
     float drop = 1.0 - 0.55 * smoothstep(0.06, 0.0, abs(fract(vW.y * 0.05 + t * 0.11 + s) - 0.5) - 0.02);
     float a = (0.14 + fres * 1.55) * scan * flick * drop;
     a *= smoothstep(1100.0, 300.0, length(vW - cameraPosition));
+    // dissolve up close: flying through a projection should read as a
+    // pass-through, not a flood of the lens
+    a *= smoothstep(10.0, 40.0, length(vW - cameraPosition));
     gl_FragColor = vec4(hc * a * 1.7, 1.0);
   }`;
 
-// JS mirror of holoFrag's palette for the street spill pools: a soft pool,
-// so a rare branch-boundary flip against the GLSL hash is cosmetic
-export function holoPalette(x, y, z) {
+// Single source of truth for hologram style: chunks.js computes it once at
+// spawn, feeds it to the form and its halo as the uSeed uniform, and uses the
+// colour for the street spill pool — form, halo and pool all read one value.
+export function holoStyle(x, y, z) {
   const s = _f21((x + y * 3.7) * 3.3, z * 3.3);
-  return ((s * 6) % 1) >= 0.5 ? [0.95, 0.35, 0.30] : [0.25, 0.85, 0.80];
+  return { s, col: ((s * 6) % 1) >= 0.5 ? [0.95, 0.35, 0.30] : [0.25, 0.85, 0.80] };
 }
 
 // Halo around a hologram: camera-facing additive quad in the form's own
-// palette colour. The vertex shader reads the same GLSL hash holoFrag uses,
-// so halo and form can never disagree about hue.
+// palette colour — the same uSeed uniform the form reads.
 export function makeHoloGlowMat() {
   return new THREE.ShaderMaterial({
     vertexShader: `
       varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
-      float hash21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+      uniform float uSeed;
       void main() {
         vec4 ctr = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
         vec3 t = ctr.xyz;
-        float s = hash21(vec2(t.x + t.y * 3.7, t.z) * 3.3);
-        vCol = mix(vec3(0.25, 0.85, 0.80), vec3(0.95, 0.35, 0.30), step(0.5, fract(s * 6.0)));
+        vCol = mix(vec3(0.25, 0.85, 0.80), vec3(0.95, 0.35, 0.30), step(0.5, fract(uSeed * 6.0)));
         vUv = uv;
         // billboard the unit quad toward the camera, scaled by the mesh scale
         float sc = length(mat3(modelMatrix)[0]);
@@ -855,15 +861,18 @@ export function makeHoloGlowMat() {
       }`,
     fragmentShader: `
       uniform float uTime;
+      uniform float uFogDensity;
       varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
       void main() {
         float r = length(vUv - 0.5) * 2.0;
         float g = exp(-r * r * 4.0);
         float fl = 0.85 + 0.15 * sin(uTime * 5.0 + vW.x * 0.4 + vW.y * 0.3);
-        float a = g * fl * smoothstep(1000.0, 250.0, length(vW - cameraPosition)) * 0.5;
+        float fd = length(vW - cameraPosition);
+        float tr = exp(-pow(fd * uFogDensity, 2.0));
+        float a = g * fl * tr * 0.55 * smoothstep(20.0, 90.0, fd);
         gl_FragColor = vec4(vCol * a, 1.0);
       }`,
-    uniforms: { uTime: { value: 0 } },
+    uniforms: { uTime: { value: 0 }, uSeed: { value: 0 }, uFogDensity: { value: FOG_DENSITY * 0.9 } },
     transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
     side: THREE.DoubleSide, fog: false,
   });

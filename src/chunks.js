@@ -19,7 +19,7 @@ import {
   fogColorUniform, FOG_DENSITY, GRID_Y, bannerTexture,
   makeLightUniforms, LIGHT_SLOTS, STRIP_SLOTS, radialTexture, makeConeGlowMat,
   makeShaftMat, skirtFrag, makeAdGlowMat, adStyleInfo, HOLO_GEOS,
-  makeHoloGlowMat, holoPalette,
+  makeHoloGlowMat, holoStyle,
 } from './world.js';
 
 const WALL_H = 1.35;
@@ -94,7 +94,7 @@ export class ChunkFactory {
     });
     this.holoMat = new THREE.ShaderMaterial({
       vertexShader: holoVert, fragmentShader: holoFrag,
-      uniforms: { uTime: { value: 0 } },
+      uniforms: { uTime: { value: 0 }, uSeed: { value: 0 } },
       transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
       side: THREE.DoubleSide, fog: false,
     });
@@ -640,8 +640,14 @@ export class ChunkFactory {
     // over the city; big and bright enough to read as landmarks
     {
       const spawn = (pos, sz) => {
+        // one style value per hologram, fed to form + halo + spill: they
+        // cannot drift apart because they read the same number
+        const st = holoStyle(pos.x, pos.y, pos.z);
+        const fm = this.holoMat.clone();
+        fm.uniforms.uTime = this.holoMat.uniforms.uTime;
+        fm.uniforms.uSeed.value = st.s;
         const m = new THREE.Mesh(
-          HOLO_GEOS[Math.floor(rnd() * HOLO_GEOS.length)], this.holoMat);
+          HOLO_GEOS[Math.floor(rnd() * HOLO_GEOS.length)], fm);
         m.position.copy(pos);
         m.rotation.y = rnd() * Math.PI;
         m.scale.setScalar(sz);
@@ -649,15 +655,18 @@ export class ChunkFactory {
         add(m);
         // the same glow pair billboards get: a halo around the form, and its
         // colour pooled onto the city and street from the spill uniforms
-        const glow = new THREE.Mesh(this.planeGeo, this.holoGlowMat);
+        const gm = this.holoGlowMat.clone();
+        gm.uniforms.uTime = this.holoGlowMat.uniforms.uTime;
+        gm.uniforms.uSeed.value = st.s;
+        const glow = new THREE.Mesh(this.planeGeo, gm);
         glow.position.copy(pos);
         glow.scale.setScalar(sz * 2.6);
         glow.frustumCulled = false;
         glow.renderOrder = 5;
         add(glow);
-        const col = holoPalette(pos.x, pos.y, pos.z);
+        (rec.holoMats || (rec.holoMats = [])).push(fm, gm);
         (rec.holoGlows || (rec.holoGlows = [])).push({
-          x: pos.x, y: pos.y, z: pos.z, int: 2.2, r: col[0], g: col[1], b: col[2],
+          x: pos.x, y: pos.y, z: pos.z, int: 2.6, r: st.col[0], g: st.col[1], b: st.col[2],
         });
       };
       const mid = CHUNK_ST >> 1;
@@ -1039,5 +1048,6 @@ export class ChunkFactory {
       }
     });
     if (rec.bannerMat) { rec.bannerMat.map?.dispose(); rec.bannerMat.dispose(); }
+    for (const m of rec.holoMats || []) m.dispose();
   }
 }

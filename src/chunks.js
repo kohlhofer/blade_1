@@ -475,6 +475,17 @@ export class ChunkFactory {
         const p = chunk.pos[i].clone()
           .addScaledVector(chunk.right[i], side * (chunk.width[i] / 2 + 16))
           .addScaledVector(chunk.up[i], 11 + rnd() * 7);
+        // the board stands clear of the city: skip the slot if a corridor
+        // block already occupies the street behind it
+        const vx = chunk.pos[i].x - p.x, vz = chunk.pos[i].z - p.z;
+        const vl = Math.hypot(vx, vz) || 1;
+        const brx = -vz / vl, brz = vx / vl;   // board width axis in plan
+        const boardHit = [0, -w / 2, w / 2].some((o) => {
+          const qx = p.x + brx * o, qz = p.z + brz * o;
+          return blds.some((b2) =>
+            Math.abs(qx - b2.x) < b2.w / 2 + 0.6 && Math.abs(qz - b2.z) < b2.d / 2 + 0.6);
+        });
+        if (boardHit) continue;
         dummy.position.copy(p);
         dummy.lookAt(chunk.pos[i].x, p.y - 3, chunk.pos[i].z);
         dummy.scale.set(w, h, 1);
@@ -528,13 +539,34 @@ export class ChunkFactory {
         const tz = hd / Math.max(Math.abs(dirZ), 1e-4);
         const fnx = tx < tz ? Math.sign(dirX) : 0;
         const fnz = tx < tz ? 0 : Math.sign(dirZ);
-        const w = Math.min(18 + rnd() * 18, b.w - 6);
+        // the face a sign stands on runs along the OTHER box axis: clamping
+        // the width against b.w while standing on a z-face hung signs over
+        // the corner
+        const fw = fnx !== 0 ? b.d : b.w;
+        if (fw < 12) continue;
+        let w = Math.min(18 + rnd() * 18, fw - 6);
         const h = Math.min(8 + rnd() * 8, Math.max(5, b.h * 0.38));
-        dummy.position.set(b.x + fnx * (hw + 1.4), b.yC + b.h * 0.3, b.z + fnz * (hd + 1.4));
+        const px = b.x + fnx * (hw + 1.4);
+        const pz = b.z + fnz * (hd + 1.4);
+        const yC = b.yC + b.h * 0.3;
+        // corner guard: blocks overlap each other in this city, so a sign
+        // edge can still land inside a neighbour — halve once, else drop it
+        const tanx = fnz, tanz = -fnx;
+        const inside = (qx, qz) => blds.some((o) => o !== b &&
+          Math.abs(qx - o.x) < o.w / 2 + 0.5 && Math.abs(qz - o.z) < o.d / 2 + 0.5);
+        const edgeHit = (ww) =>
+          inside(px + tanx * ww / 2, pz + tanz * ww / 2) ||
+          inside(px - tanx * ww / 2, pz - tanz * ww / 2);
+        if (inside(px, pz)) continue;
+        if (edgeHit(w)) {
+          w *= 0.5;
+          if (edgeHit(w)) continue;
+        }
+        dummy.position.set(px, yC, pz);
         dummy.rotation.set(0, Math.atan2(fnx, fnz), 0);
         dummy.scale.set(w, h, 1);
         dummy.updateMatrix();
-        const info2 = adStyleInfo(dummy.position.x, dummy.position.y, dummy.position.z);
+        const info2 = adStyleInfo(px, yC, pz);
         ads.push({ m: dummy.matrix.clone(), col: info2 });
         if (info2) {
           adMeta.push({ p: dummy.position.clone(), q: dummy.quaternion.clone(), w, h, nx: dirX, nz: dirZ, int: 1.4, col: info2 });

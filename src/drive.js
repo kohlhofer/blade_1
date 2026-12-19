@@ -259,3 +259,22 @@ window.__drive = {
   flyby: () => { flyby = { s: player.s + 120, t0: runT }; camMode = 'flyby'; world.flybyS = flyby.s; },
   pause: (p) => { paused = !!p; },
 };
+
+// ---- #fps: frame-rate readout for triage on weak machines
+if (location.hash.includes('fps')) {
+  const el = document.createElement('div');
+  el.style.cssText = 'position:fixed;right:10px;top:10px;z-index:50;' +
+    'font:12px/1.2 ui-monospace,monospace;color:#9fe8ff;background:rgba(0,0,0,.5);' +
+    'padding:4px 8px;border-radius:4px;pointer-events:none';
+  document.body.appendChild(el);
+  let frames = 0, last = performance.now();
+  const tick = (now) => {
+    frames++;
+    if (now - last >= 1000) {
+      el.textContent = Math.round((frames * 1000) / (now - last)) + ' fps';
+      frames = 0; last = now;
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}

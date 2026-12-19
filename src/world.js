@@ -824,6 +824,51 @@ export const holoFrag = `
     gl_FragColor = vec4(hc * a * 1.7, 1.0);
   }`;
 
+// JS mirror of holoFrag's palette for the street spill pools: a soft pool,
+// so a rare branch-boundary flip against the GLSL hash is cosmetic
+export function holoPalette(x, y, z) {
+  const s = _f21((x + y * 3.7) * 3.3, z * 3.3);
+  return ((s * 6) % 1) >= 0.5 ? [0.95, 0.35, 0.30] : [0.25, 0.85, 0.80];
+}
+
+// Halo around a hologram: camera-facing additive quad in the form's own
+// palette colour. The vertex shader reads the same GLSL hash holoFrag uses,
+// so halo and form can never disagree about hue.
+export function makeHoloGlowMat() {
+  return new THREE.ShaderMaterial({
+    vertexShader: `
+      varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
+      float hash21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+      void main() {
+        vec4 ctr = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        vec3 t = ctr.xyz;
+        float s = hash21(vec2(t.x + t.y * 3.7, t.z) * 3.3);
+        vCol = mix(vec3(0.25, 0.85, 0.80), vec3(0.95, 0.35, 0.30), step(0.5, fract(s * 6.0)));
+        vUv = uv;
+        // billboard the unit quad toward the camera, scaled by the mesh scale
+        float sc = length(mat3(modelMatrix)[0]);
+        vec3 camR = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+        vec3 camU = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+        vec3 wp = t + (camR * position.x + camU * position.y) * sc;
+        vW = wp;
+        gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+      }`,
+    fragmentShader: `
+      uniform float uTime;
+      varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
+      void main() {
+        float r = length(vUv - 0.5) * 2.0;
+        float g = exp(-r * r * 4.0);
+        float fl = 0.85 + 0.15 * sin(uTime * 5.0 + vW.x * 0.4 + vW.y * 0.3);
+        float a = g * fl * smoothstep(1000.0, 250.0, length(vW - cameraPosition)) * 0.5;
+        gl_FragColor = vec4(vCol * a, 1.0);
+      }`,
+    uniforms: { uTime: { value: 0 } },
+    transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
+    side: THREE.DoubleSide, fog: false,
+  });
+}
+
 const trailFrag = `
   varying float vA;
   uniform vec3 uColor;
@@ -1409,13 +1454,16 @@ export class World {
     }
   }
 
-  // ---- nearest live billboards into the shared spill uniforms ----
+  // ---- nearest live billboards and holograms into the shared spill uniforms
   _updateAdLights(camPos) {
     const cands = [];
     if (this.chunkFactory) {
       for (const rec of this.chunkFactory.chunks.values()) {
-        if (!rec.ads) continue;
-        for (const a of rec.ads) {
+        for (const a of rec.ads || []) {
+          const dx = a.x - camPos.x, dy = a.y - camPos.y, dz = a.z - camPos.z;
+          cands.push([dx * dx + dy * dy + dz * dz, a]);
+        }
+        for (const a of rec.holoGlows || []) {
           const dx = a.x - camPos.x, dy = a.y - camPos.y, dz = a.z - camPos.z;
           cands.push([dx * dx + dy * dy + dz * dz, a]);
         }

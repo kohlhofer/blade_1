@@ -19,6 +19,7 @@ import {
   fogColorUniform, FOG_DENSITY, GRID_Y, bannerTexture,
   makeLightUniforms, LIGHT_SLOTS, STRIP_SLOTS, radialTexture, makeConeGlowMat,
   makeShaftMat, skirtFrag, makeAdGlowMat, adStyleInfo, HOLO_GEOS,
+  makeHoloGlowMat, holoPalette,
 } from './world.js';
 
 const WALL_H = 1.35;
@@ -116,6 +117,7 @@ export class ChunkFactory {
     this.planeGeo = new THREE.PlaneGeometry(1, 1);
     this.coneGeo = new THREE.ConeGeometry(1, 1, 12, 1, true);
     this.mats = [this.surfMat, this.wallMat, this.padMat, this.cityMat, this.adMat, this.holoMat, this.shaftMat];
+    this.holoGlowMat = makeHoloGlowMat();
   }
 
   updateUniforms(time, boost, flash) {
@@ -129,6 +131,7 @@ export class ChunkFactory {
     this.holoMat.uniforms.uTime.value = time;
     this.shaftMat.uniforms.uTime.value = time;
     this.adGlowMat.uniforms.uTime.value = time;
+    this.holoGlowMat.uniforms.uTime.value = time;
   }
 
   // ---- real lights: pick the nearest few to the camera, flicker them,
@@ -644,6 +647,18 @@ export class ChunkFactory {
         m.scale.setScalar(sz);
         m.frustumCulled = false;
         add(m);
+        // the same glow pair billboards get: a halo around the form, and its
+        // colour pooled onto the city and street from the spill uniforms
+        const glow = new THREE.Mesh(this.planeGeo, this.holoGlowMat);
+        glow.position.copy(pos);
+        glow.scale.setScalar(sz * 2.6);
+        glow.frustumCulled = false;
+        glow.renderOrder = 5;
+        add(glow);
+        const col = holoPalette(pos.x, pos.y, pos.z);
+        (rec.holoGlows || (rec.holoGlows = [])).push({
+          x: pos.x, y: pos.y, z: pos.z, int: 2.2, r: col[0], g: col[1], b: col[2],
+        });
       };
       const mid = CHUNK_ST >> 1;
       spawn(chunk.pos[mid].clone().add(new THREE.Vector3(0, 26 + rnd() * 18, 0)),

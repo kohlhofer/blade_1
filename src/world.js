@@ -612,84 +612,94 @@ export const cityFrag = `
     gl_FragColor = vec4(col, 1.0);
   }`;
 
-// ---- megabillboards: animated ad panels, four styles, seeded per instance ----
+// ---- megabillboards: dot-matrix pixel screens, four styles, one palette per
+// instance (content, halo and street spill all read the same colour) ----
 export const adVert = `
-  varying vec2 vUv; varying vec2 vSeed; varying vec3 vWorld;
+  varying vec2 vUv; varying vec2 vSeed; varying vec3 vWorld; varying vec2 vGrid; varying vec3 vCol;
   void main() {
     vUv = uv;
+    vCol = instanceColor;
     vSeed = vec2(instanceMatrix[3].x + instanceMatrix[3].y * 3.7, instanceMatrix[3].z);
+    // pixel grid in world units: every board shows ~1.6 m cells whatever its size
+    vec2 sc = vec2(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz));
+    vGrid = vec2(max(6.0, floor(sc.x / 1.6)), max(4.0, floor(sc.y / 1.6)));
     vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
     vWorld = wp.xyz;
     gl_Position = projectionMatrix * viewMatrix * wp;
   }`;
 
 export const adFrag = `
-  varying vec2 vUv; varying vec2 vSeed; varying vec3 vWorld;
+  varying vec2 vUv; varying vec2 vSeed; varying vec3 vWorld; varying vec2 vGrid; varying vec3 vCol;
   uniform float uTime;
   ${FOG_GLSL}
   float hash21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
   void main() {
     float s = hash21(vSeed * 7.31);
-    vec2 uv = vUv;
     float t = uTime;
-    // glitch slice: an occasional horizontal band jumps sideways, like a
-    // failing CRT row
-    float gline = hash21(vec2(floor(vUv.y * 26.0), floor(t * 3.0) + s * 7.0));
-    if (gline > 0.965) uv.x += (gline - 0.965) * 2.0;
-    // dead panel: some signs are simply broken, dark glass in the fog
-    if (hash21(vSeed * 3.77) > 0.82) {
+    // dead panels arrive with a black instance colour (adStyleInfo returned
+    // null): dark glass in the fog, and no halo or spill behind them
+    if (dot(vCol, vCol) < 1e-8) {
       vec3 dark = vec3(0.035, 0.03, 0.026);
-      dark += vec3(0.05, 0.03, 0.015) * smoothstep(0.5, 0.0, uv.y);
+      dark += vec3(0.05, 0.03, 0.015) * smoothstep(0.5, 0.0, vUv.y);
       gl_FragColor = vec4(applyFog(dark, vWorld), 1.0);
       return;
     }
-    vec3 col = vec3(0.010, 0.009, 0.008);
+    // one palette per board, set from adStyleInfo at placement: content, halo
+    // and street spill read the same colour by construction
+    vec3 pal = vCol;
+    // stepped refresh: the matrix redraws in discrete frames, boards out of phase
+    float tq = floor((t + s * 3.0) * 9.0) / 9.0;
+    // dot matrix: a round lit dot per cell, dark gaps between
+    vec2 cell = floor(vUv * vGrid);
+    vec2 f = fract(vUv * vGrid);
+    float d = length(f - 0.5);
+    float dotMask = smoothstep(0.46, 0.30, d);
+    // glitch row: an occasional line of cells jumps sideways
+    float gline = hash21(vec2(cell.y, floor(t * 2.5) + s * 7.0));
+    vec2 gc = cell;
+    if (gline > 0.96) gc.x += 3.0 + floor(gline * 9.0);
+    float inten = 0.0;
     if (s < 0.25) {
-      // scrolling bands + glyph logo
-      float band = fract(uv.y * 3.0 - t * 0.11 + s);
-      float stripe = smoothstep(0.0, 0.06, band) * smoothstep(0.16, 0.1, band);
-      vec3 c1 = mix(vec3(1.0, 0.45, 0.12), vec3(1.0, 0.18, 0.22), step(0.5, fract(s * 7.0)));
-      col += c1 * stripe * 1.1;
-      vec2 q = uv - vec2(0.5, 0.55);
-      float logo = smoothstep(0.17, 0.15, abs(q.x)) * smoothstep(0.11, 0.09, abs(q.y));
-      float glyph = step(0.5, fract(q.x * 14.0 + q.y * 7.0));
-      col += c1 * logo * (0.45 + 0.55 * glyph) * 0.9;
+      // scrolling glyph rows under a bright logo band
+      float gx = gc.x + floor(tq * 7.0 + gc.y * 1.5);
+      float g = hash21(vec2(gx, gc.y * 3.1 + s * 17.0));
+      inten = step(0.34, g) * (0.55 + 0.45 * hash21(vec2(gx * 1.7, gc.y)));
+      if (abs(gc.y - vGrid.y * 0.62) < 1.6) inten = max(inten, 0.95);
     } else if (s < 0.5) {
-      // glyph rain columns
-      float cx = floor(uv.x * 22.0);
-      float sp = 0.25 + hash21(vec2(cx, s)) * 0.6;
-      float ry = uv.y * 9.0 + t * sp;
-      float on = step(0.3, hash21(vec2(cx, floor(ry))));
-      vec3 gc = mix(vec3(1.0, 0.55, 0.15), vec3(0.15, 0.75, 0.65), step(0.6, fract(s * 13.0)));
-      col += gc * on * fract(ry) * 1.0;
+      // glyph rain: columns of falling lit cells with a brighter head
+      float cx = gc.x;
+      float sp = 1.0 + floor(hash21(vec2(cx, s)) * 4.0);
+      float ry = gc.y + floor(tq * sp * 2.0);
+      float on = step(0.38, hash21(vec2(cx, ry)));
+      inten = on * (0.35 + 0.65 * hash21(vec2(cx * 2.3, ry * 1.1)));
+      if (on > 0.5 && hash21(vec2(cx, ry - 1.0)) < 0.45) inten = 1.25;
     } else if (s < 0.75) {
-      // pulsing rings
-      vec2 q = uv - 0.5; q.x *= 2.2;
+      // pulsing rings marching outward on the grid
+      vec2 q = (gc - vGrid * 0.5) / vGrid;
+      q.x *= vGrid.x / vGrid.y;
       float r = length(q);
-      float ring = smoothstep(0.025, 0.0, abs(r - 0.24 - 0.05 * sin(t * 1.7 + s * 20.0)));
-      float ring2 = smoothstep(0.018, 0.0, abs(r - 0.33 + 0.04 * sin(t * 1.3)));
-      vec3 rc = mix(vec3(1.0, 0.55, 0.10), vec3(1.0, 0.20, 0.25), step(0.5, fract(s * 5.0)));
-      col += rc * (ring * 1.3 + ring2 * 0.9);
-      col += rc * smoothstep(0.06, 0.0, r) * (0.5 + 0.3 * sin(t * 3.0));
+      float rr = fract(tq * 0.35 + s);
+      inten = step(abs(r - rr * 0.75), 0.09) * 1.1;
+      inten += step(r, 0.10) * (0.6 + 0.4 * sin(tq * 6.0));
     } else {
-      // chase-light blocks + sweep line
-      vec2 cell = floor(uv * vec2(16.0, 6.0));
-      float on = step(0.74, hash21(cell + floor(t * 2.0) + s * 31.0));
-      vec3 bc = mix(vec3(1.0, 0.5, 0.12), vec3(0.15, 0.75, 0.65), step(0.5, fract(s * 3.0)));
-      col += bc * on * 1.0;
-      float sw = smoothstep(0.02, 0.0, abs(fract(uv.x - t * 0.15) - 0.5));
-      col += vec3(0.85, 0.8, 0.7) * sw * 0.5;
+      // chase blocks + a bright sweep column
+      inten = step(0.60, hash21(gc + floor(tq * 3.0) + s * 31.0)) * 0.9;
+      float swp = floor(fract(tq * 0.14 + s) * vGrid.x);
+      if (abs(gc.x - swp) < 1.2) inten = max(inten, 1.15);
     }
-    // frame, scanlines, flicker: a tired sign in the wet air
-    float bd = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    vec3 fc = mix(vec3(0.9, 0.45, 0.15), vec3(0.9, 0.25, 0.2), fract(s * 9.0));
-    col += fc * smoothstep(0.02, 0.008, bd) * 0.8;
-    col *= 0.80 + 0.20 * sin(uv.y * 240.0);
-    col *= 0.90 + 0.10 * hash21(vec2(floor(t * 16.0), s));
     // rolling refresh bar and the odd dropout frame: a screen, not a poster
-    float roll = fract(uv.y * 0.9 + t * 0.06 + s);
-    col += col * smoothstep(0.0, 0.05, roll) * smoothstep(0.14, 0.06, roll) * 0.9;
-    if (hash21(vec2(floor(t * 8.0), s * 13.0)) > 0.94) col *= 0.35;
+    float roll = fract(vUv.y * 0.9 + tq * 0.10 + s);
+    inten *= 1.0 + 0.35 * smoothstep(0.0, 0.06, roll) * smoothstep(0.16, 0.07, roll);
+    if (hash21(vec2(floor(t * 7.0), s * 13.0)) > 0.95) inten *= 0.55;
+    // bright matrix: hue-driven, with a white-hot core on the hottest pixels
+    vec3 col = pal * inten * 2.3;
+    col += mix(pal, vec3(1.0, 0.93, 0.82), 0.7) * pow(clamp(inten, 0.0, 1.4), 3.0) * 0.5;
+    // unlit dots stay faintly lit: the matrix reads even where dark
+    col += pal * 0.08 * dotMask;
+    col *= mix(0.42, 1.0, dotMask);
+    // frame in the board's own colour
+    float bd = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
+    col += pal * smoothstep(0.016, 0.006, bd) * 0.9;
     col = applyFog(col, vWorld);
     col = mix(col, vec3(0.40, 0.21, 0.11), smoothstep(60.0, 750.0, length(vWorld - cameraPosition)));
     gl_FragColor = vec4(col, 1.0);
@@ -717,7 +727,7 @@ export function makeAdGlowMat() {
         float halo = 0.3 * exp(-length(vUv - 0.5) * 3.5);
         float fl = 0.85 + 0.15 * sin(uTime * 7.0 + vW.x * 0.5 + vW.y * 0.3);
         float fd = length(vW - cameraPosition);
-        float a = (g + halo) * fl * smoothstep(900.0, 200.0, fd) * 1.1;
+        float a = (g + halo) * fl * smoothstep(900.0, 200.0, fd) * 1.45;
         gl_FragColor = vec4(vCol * a, 1.0);
       }`,
     uniforms: { uTime: { value: 0 } },
@@ -743,11 +753,13 @@ const _f21 = (x, y) => {
   return fr((px + d) * (py + d));
 };
 
-// mirror of adFrag's per-instance style: dead panels return null, live ones
-// return their palette colour so glow halos and light pools match the board
+// Single source of truth for board state: dead panels return null (no glow,
+// no street spill; the panel shader sees a black instance colour and paints
+// dark glass), live ones return their palette colour, which drives the halo,
+// the light pools and the matrix content itself.
 export function adStyleInfo(x, y, z) {
   const sx = x + y * 3.7, sz = z;
-  if (_f21(sx * 3.77, sz * 3.77) > 0.82) return null;
+  if (_f21(sx * 3.77, sz * 3.77) > 0.86) return null;
   const s = _f21(sx * 7.31, sz * 7.31);
   const mix3 = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
   if (s < 0.25) return mix3([1.0, 0.45, 0.12], [1.0, 0.18, 0.22], ((s * 7) % 1) >= 0.5 ? 1 : 0);

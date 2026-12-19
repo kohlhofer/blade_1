@@ -435,8 +435,8 @@ export class ChunkFactory {
         dummy.lookAt(chunk.pos[i].x, p.y - 3, chunk.pos[i].z);
         dummy.scale.set(w, h, 1);
         dummy.updateMatrix();
-        ads.push(dummy.matrix.clone());
         const info = adStyleInfo(p.x, p.y, p.z);
+        ads.push({ m: dummy.matrix.clone(), col: info });
         if (info) {
           const nx = chunk.pos[i].x - p.x, nz = chunk.pos[i].z - p.z;
           const nl = Math.hypot(nx, nz) || 1;
@@ -479,16 +479,26 @@ export class ChunkFactory {
         dummy.lookAt(bx, dummy.position.y, bz);
         dummy.scale.set(w, h, 1);
         dummy.updateMatrix();
-        ads.push(dummy.matrix.clone());
         const info2 = adStyleInfo(dummy.position.x, dummy.position.y, dummy.position.z);
+        ads.push({ m: dummy.matrix.clone(), col: info2 });
         if (info2) {
           adMeta.push({ p: dummy.position.clone(), q: dummy.quaternion.clone(), w, h, nx: dirX, nz: dirZ, int: 1.4, col: info2 });
         }
       }
       if (ads.length) {
         const inst = new THREE.InstancedMesh(this.planeGeo, this.adMat, ads.length);
-        ads.forEach((m, i) => inst.setMatrixAt(i, m));
+        // per-instance palette: dead boards carry black (the shader paints
+        // them dark glass), live boards the very colour their halo and street
+        // spill pool use — content and glow cannot disagree
+        const cc = new THREE.Color();
+        ads.forEach((e, i) => {
+          inst.setMatrixAt(i, e.m);
+          if (e.col) cc.setRGB(e.col[0], e.col[1], e.col[2]);
+          else cc.setRGB(0, 0, 0);
+          inst.setColorAt(i, cc);
+        });
         inst.instanceMatrix.needsUpdate = true;
+        if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
         inst.frustumCulled = false;
         add(inst);
       }

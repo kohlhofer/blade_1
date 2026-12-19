@@ -440,7 +440,7 @@ export class ChunkFactory {
         if (info) {
           const nx = chunk.pos[i].x - p.x, nz = chunk.pos[i].z - p.z;
           const nl = Math.hypot(nx, nz) || 1;
-          adMeta.push({ p: p.clone(), q: dummy.quaternion.clone(), w, h, nx: nx / nl, nz: nz / nl, int: 1.4, col: info });
+          adMeta.push({ p: p.clone(), q: dummy.quaternion.clone(), w, h, nx: nx / nl, nz: nz / nl, int: 1.8, col: info });
         }
         // legs down to the street + a back panel: built structures, not floating panels
         const e = dummy.matrix.elements;
@@ -482,7 +482,7 @@ export class ChunkFactory {
         ads.push(dummy.matrix.clone());
         const info2 = adStyleInfo(dummy.position.x, dummy.position.y, dummy.position.z);
         if (info2) {
-          adMeta.push({ p: dummy.position.clone(), q: dummy.quaternion.clone(), w, h, nx: dirX, nz: dirZ, int: 1.1, col: info2 });
+          adMeta.push({ p: dummy.position.clone(), q: dummy.quaternion.clone(), w, h, nx: dirX, nz: dirZ, int: 1.4, col: info2 });
         }
       }
       if (ads.length) {
@@ -502,7 +502,7 @@ export class ChunkFactory {
         const gm = new THREE.Matrix4(), gs = new THREE.Vector3(), gp = new THREE.Vector3();
         adMeta.forEach((m, i) => {
           gp.set(m.p.x - m.nx * 0.35, m.p.y, m.p.z - m.nz * 0.35);
-          gs.set(m.w * 1.9, m.h * 1.9, 1);
+          gs.set(m.w * 2.6, m.h * 2.6, 1);
           gm.compose(gp, m.q, gs);
           ginst.setMatrixAt(i, gm);
           ginst.setColorAt(i, new THREE.Color(m.col[0], m.col[1], m.col[2]));

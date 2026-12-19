@@ -375,8 +375,8 @@ const gridFrag = `
     for (int i = 0; i < 8; i++) {
       if (uAP[i].w < 0.01) continue;
       vec3 ld = uAP[i].xyz - vWorld;
-      float att = uAP[i].w / (1.0 + dot(ld, ld) * 0.0010);
-      col += uAC[i] * att * 0.3;
+      float att = uAP[i].w / (1.0 + dot(ld, ld) * 0.0006);
+      col += uAC[i] * att * 0.45;
     }
     col = applyFog(col, vWorld);
     // fade the far grid into the sky's horizon glow so there is no seam:
@@ -560,9 +560,9 @@ export const cityFrag = `
         if (uAP[i].w < 0.01) continue;
         vec3 ld = uAP[i].xyz - vWorld;
         float dist = length(ld);
-        float att = uAP[i].w / (1.0 + dist * dist * 0.0012);
+        float att = uAP[i].w / (1.0 + dist * dist * 0.0007);
         float nd = max(dot(n, ld / dist), 0.0);
-        col += uAC[i] * att * nd * 0.35;
+        col += uAC[i] * att * nd * 0.5;
       }
       // podium band at the street end: heavier concrete, shadowed top edge
       float pod = 1.0 - smoothstep(14.0, 26.0, vWorld.y - ${GRID_Y}.0);
@@ -632,6 +632,10 @@ export const adFrag = `
     float s = hash21(vSeed * 7.31);
     vec2 uv = vUv;
     float t = uTime;
+    // glitch slice: an occasional horizontal band jumps sideways, like a
+    // failing CRT row
+    float gline = hash21(vec2(floor(vUv.y * 26.0), floor(t * 3.0) + s * 7.0));
+    if (gline > 0.965) uv.x += (gline - 0.965) * 2.0;
     // dead panel: some signs are simply broken, dark glass in the fog
     if (hash21(vSeed * 3.77) > 0.82) {
       vec3 dark = vec3(0.035, 0.03, 0.026);
@@ -682,6 +686,10 @@ export const adFrag = `
     col += fc * smoothstep(0.02, 0.008, bd) * 0.8;
     col *= 0.80 + 0.20 * sin(uv.y * 240.0);
     col *= 0.90 + 0.10 * hash21(vec2(floor(t * 16.0), s));
+    // rolling refresh bar and the odd dropout frame: a screen, not a poster
+    float roll = fract(uv.y * 0.9 + t * 0.06 + s);
+    col += col * smoothstep(0.0, 0.05, roll) * smoothstep(0.14, 0.06, roll) * 0.9;
+    if (hash21(vec2(floor(t * 8.0), s * 13.0)) > 0.94) col *= 0.35;
     col = applyFog(col, vWorld);
     col = mix(col, vec3(0.40, 0.21, 0.11), smoothstep(60.0, 750.0, length(vWorld - cameraPosition)));
     gl_FragColor = vec4(col, 1.0);
@@ -703,13 +711,13 @@ export function makeAdGlowMat() {
       uniform float uTime;
       varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
       void main() {
-        // the panel occupies the middle 1/1.9 of this halo quad
-        float e = max(abs(vUv.x - 0.5), abs(vUv.y - 0.5)) - 0.263;
-        float g = exp(-max(e, 0.0) * max(e, 0.0) * 110.0);
-        float halo = 0.22 * exp(-length(vUv - 0.5) * 4.5);
+        // the panel occupies the middle 1/2.6 of this halo quad
+        float e = max(abs(vUv.x - 0.5), abs(vUv.y - 0.5)) - 0.192;
+        float g = exp(-max(e, 0.0) * max(e, 0.0) * 60.0);
+        float halo = 0.3 * exp(-length(vUv - 0.5) * 3.5);
         float fl = 0.85 + 0.15 * sin(uTime * 7.0 + vW.x * 0.5 + vW.y * 0.3);
         float fd = length(vW - cameraPosition);
-        float a = (g + halo) * fl * smoothstep(900.0, 200.0, fd) * 0.75;
+        float a = (g + halo) * fl * smoothstep(900.0, 200.0, fd) * 1.1;
         gl_FragColor = vec4(vCol * a, 1.0);
       }`,
     uniforms: { uTime: { value: 0 } },

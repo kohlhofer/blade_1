@@ -6,11 +6,12 @@
 //
 // The city is placed against the track corridor with the same four tiers the
 // fixed circuit used (coarse mass, corridor blocks, filler, canyon walls) plus
-// deliberate close passes. Placement checks clearance against the track's
-// history hash, and a threat pass kills any building a later-generated stretch
-// of track would cut through.
+// deliberate close passes, all modulated by density pockets that open the city
+// into plazas and gaps along the route and pack it into canyons. Placement
+// checks clearance against the live track window, and a threat pass kills any
+// building a later-generated stretch of track would cut through.
 import * as THREE from 'three';
-import { clamp, mulberry32 } from './util.js';
+import { clamp, lerp, smoothstep, mulberry32 } from './util.js';
 import { DS, CHUNK_LEN, CHUNK_ST } from './stream.js';
 import {
   trackVert, surfVert, trackFrag, wallFrag, padFrag,
@@ -24,6 +25,21 @@ const WALL_H = 1.35;
 const DECK_M = 2.4;           // deck margin outside the rails: the inset verge
 const SKIRT_H = 3.4;          // fascia depth under the deck edge
 const BCELL = 96;              // building threat-hash cell (m)
+// Density pockets: the city breathes along the route. Smooth value noise over
+// ~800 m cells, shaped so it dwells at its extremes — open gaps and plazas on
+// one end, packed canyon on the other. A pure function of s, so chunks
+// attached at different moments agree on the same pocket.
+const _pocketHash = (i) => {
+  const x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+  return x - Math.floor(x);
+};
+export function cityPocket(s) {
+  const cell = Math.floor(s / 800);
+  const f = s / 800 - cell;
+  const t = f * f * (3 - 2 * f);
+  const v = _pocketHash(cell) + (_pocketHash(cell + 1) - _pocketHash(cell)) * t;
+  return smoothstep(0.25, 0.75, v);   // 0 = open gap, 1 = packed canyon
+}
 const _m4 = new THREE.Matrix4();
 const _q = new THREE.Quaternion();
 const _sc = new THREE.Vector3();
@@ -758,12 +774,13 @@ export class ChunkFactory {
         for (let z = Math.floor(z0 / 62) * 62; z < z1; z += 62) {
           const jx = x + (rnd() - 0.5) * 44;
           const jz = z + (rnd() - 0.5) * 44;
-          if (rnd() > density) continue;
+          const c = track.clearance(jx, jz);
+          // pockets thin the coarse mass into gaps or pack it into canyon
+          if (rnd() > density * lerp(0.35, 1.1, cityPocket(c.s))) continue;
           const r = rnd();
           const h = 40 + r * r * 330 + (r > 0.94 ? 240 : 0);
           const w = 22 + rnd() * 32;
           const dp = 22 + rnd() * 32;
-          const c = track.clearance(jx, jz);
           const topY = GRID_Y + h;
           const faceGap = c.d - Math.hypot(w, dp) / 2;
           if (topY > c.ty - 22 && (faceGap < c.w / 2 + 6 || topY > c.ty + 140)) continue;
@@ -781,7 +798,8 @@ export class ChunkFactory {
           const jz = z + (rnd() - 0.5) * 16;
           const c = track.clearance(jx, jz);
           if (c.d > 300) continue;
-          if (rnd() < 0.3) continue; // streets and plazas
+          // plazas where the city opens, solid block faces in the canyons
+          if (rnd() < lerp(0.62, 0.10, cityPocket(c.s))) continue;
           const w = 20 + rnd() * 22;
           const dp = 20 + rnd() * 22;
           if (c.d - Math.hypot(w, dp) / 2 < c.w / 2 + 6) continue;
@@ -798,13 +816,13 @@ export class ChunkFactory {
       const [x0, x1, z0, z1] = aabb(640);
       for (let x = Math.floor(x0 / 46) * 46; x < x1; x += 46) {
         for (let z = Math.floor(z0 / 46) * 46; z < z1; z += 46) {
-          if (rnd() < 0.42) continue;
           const jx = x + (rnd() - 0.5) * 20;
           const jz = z + (rnd() - 0.5) * 20;
+          const c = track.clearance(jx, jz);
+          if (rnd() < lerp(0.72, 0.25, cityPocket(c.s))) continue;
           const h = 8 + rnd() * rnd() * 40;
           const w = 24 + rnd() * 30;
           const dp = 24 + rnd() * 30;
-          const c = track.clearance(jx, jz);
           const topY = GRID_Y + h;
           const faceGap = c.d - Math.hypot(w, dp) / 2;
           if (topY > c.ty - 22 && faceGap < c.w / 2 + 5) continue;
@@ -813,10 +831,12 @@ export class ChunkFactory {
       }
     }
 
-    // tier 4: canyon walls flanking the ribbon — the corridor always reads built
+    // tier 4: canyon walls flanking the ribbon — the corridor always reads
+    // built, except where the city opens into gaps and the ribbon runs
+    // elevated over open plazas
     for (let i = 0; i < CHUNK_ST; i += 20) {
       for (const side of [1, -1]) {
-        if (rnd() < 0.28) continue;
+        if (rnd() < lerp(0.78, 0.16, cityPocket(chunk.s0 + i * DS))) continue;
         const w = 24 + rnd() * 22;
         const fp = 22 + rnd() * 26;
         const rx = Math.abs(chunk.right[i].x), rz = Math.abs(chunk.right[i].z);
@@ -829,11 +849,12 @@ export class ChunkFactory {
       }
     }
 
-    // deliberate close passes: towers hugging the ribbon for canyon moments
+    // deliberate close passes: towers hugging the ribbon for canyon moments,
+    // mostly reserved for the packed pockets
     for (let t = 0; t < 3; t++) {
       const i = Math.floor(rnd() * CHUNK_ST);
       for (const side of [1, -1]) {
-        if (rnd() < 0.22) continue;
+        if (rnd() < lerp(0.62, 0.10, cityPocket(chunk.s0 + i * DS))) continue;
         const fp = 26 + rnd() * 28;
         const rx = Math.abs(chunk.right[i].x), rz = Math.abs(chunk.right[i].z);
         const d = chunk.width[i] / 2 + 12 + (rx + rz) * fp / 2 + rnd() * 8;

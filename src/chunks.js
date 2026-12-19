@@ -17,7 +17,7 @@ import {
   cityVert, cityFrag, adVert, adFrag, holoVert, holoFrag,
   fogColorUniform, FOG_DENSITY, GRID_Y, bannerTexture,
   makeLightUniforms, LIGHT_SLOTS, STRIP_SLOTS, radialTexture, makeConeGlowMat,
-  makeShaftMat, skirtFrag,
+  makeShaftMat, skirtFrag, makeAdGlowMat, adStyleInfo,
 } from './world.js';
 
 const WALL_H = 1.35;
@@ -86,6 +86,9 @@ export class ChunkFactory {
     this.coneGlowMat = makeConeGlowMat();
     this.shaftMat = makeShaftMat();
     this.shaftGeo = new THREE.CylinderGeometry(1, 1, 1, 10, 1, true);
+    this.adGlowMat = makeAdGlowMat();
+    // boards sit out in the smog: let the murk eat them harder than the ribbon
+    this.adMat.uniforms.uFogDensity.value = FOG_DENSITY * 1.7;
     this.coneGeo = new THREE.ConeGeometry(1, 1, 16, 1, true);
     this.coneGeo.translate(0, 0.5, 0); // pivot at the source
     this.gatePostMat = new THREE.MeshStandardMaterial({ color: 0x1a1712, metalness: 0.7, roughness: 0.45, emissive: 0x2a1608, emissiveIntensity: 0.25 });
@@ -109,6 +112,7 @@ export class ChunkFactory {
     this.adMat.uniforms.uTime.value = time;
     this.holoMat.uniforms.uTime.value = time;
     this.shaftMat.uniforms.uTime.value = time;
+    this.adGlowMat.uniforms.uTime.value = time;
   }
 
   // ---- real lights: pick the nearest few to the camera, flicker them,
@@ -415,6 +419,7 @@ export class ChunkFactory {
     {
       const ads = [];
       const frames = [];
+      const adMeta = [];
       const dummy = new THREE.Object3D();
       const boardEvery = 190;
       for (let j = Math.floor(chunk.s0 / boardEvery); (j + 1) * boardEvery <= chunk.s1 + boardEvery; j++) {
@@ -431,6 +436,12 @@ export class ChunkFactory {
         dummy.scale.set(w, h, 1);
         dummy.updateMatrix();
         ads.push(dummy.matrix.clone());
+        const info = adStyleInfo(p.x, p.y, p.z);
+        if (info) {
+          const nx = chunk.pos[i].x - p.x, nz = chunk.pos[i].z - p.z;
+          const nl = Math.hypot(nx, nz) || 1;
+          adMeta.push({ p: p.clone(), q: dummy.quaternion.clone(), w, h, nx: nx / nl, nz: nz / nl, int: 1.4, col: info });
+        }
         // legs down to the street + a back panel: built structures, not floating panels
         const e = dummy.matrix.elements;
         const rx = e[0], rz = e[2];
@@ -469,6 +480,10 @@ export class ChunkFactory {
         dummy.scale.set(w, h, 1);
         dummy.updateMatrix();
         ads.push(dummy.matrix.clone());
+        const info2 = adStyleInfo(dummy.position.x, dummy.position.y, dummy.position.z);
+        if (info2) {
+          adMeta.push({ p: dummy.position.clone(), q: dummy.quaternion.clone(), w, h, nx: dirX, nz: dirZ, int: 1.1, col: info2 });
+        }
       }
       if (ads.length) {
         const inst = new THREE.InstancedMesh(this.planeGeo, this.adMat, ads.length);
@@ -476,6 +491,27 @@ export class ChunkFactory {
         inst.instanceMatrix.needsUpdate = true;
         inst.frustumCulled = false;
         add(inst);
+      }
+      // halo in each board's own colour, plus its spill into the light pools
+      if (adMeta.length) {
+        rec.ads = adMeta.map((m) => ({
+          x: m.p.x - m.nx * 3, y: m.p.y, z: m.p.z - m.nz * 3,
+          int: m.int, r: m.col[0], g: m.col[1], b: m.col[2],
+        }));
+        const ginst = new THREE.InstancedMesh(this.planeGeo, this.adGlowMat, adMeta.length);
+        const gm = new THREE.Matrix4(), gs = new THREE.Vector3(), gp = new THREE.Vector3();
+        adMeta.forEach((m, i) => {
+          gp.set(m.p.x - m.nx * 0.35, m.p.y, m.p.z - m.nz * 0.35);
+          gs.set(m.w * 1.9, m.h * 1.9, 1);
+          gm.compose(gp, m.q, gs);
+          ginst.setMatrixAt(i, gm);
+          ginst.setColorAt(i, new THREE.Color(m.col[0], m.col[1], m.col[2]));
+        });
+        ginst.instanceMatrix.needsUpdate = true;
+        if (ginst.instanceColor) ginst.instanceColor.needsUpdate = true;
+        ginst.frustumCulled = false;
+        ginst.renderOrder = 5;
+        add(ginst);
       }
       if (frames.length) {
         const inst = new THREE.InstancedMesh(this.boxGeo, this.frameMat, frames.length);

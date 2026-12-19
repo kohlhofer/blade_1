@@ -319,6 +319,7 @@ const gridFrag = `
   varying vec3 vWorld;
   uniform float uTime;
   uniform vec4 uShaft[8];
+  uniform vec4 uAP[8]; uniform vec3 uAC[8];
   uniform vec3 uLine; uniform vec3 uMajor; uniform vec3 uHorizon;
   uniform vec3 uLP[10]; uniform vec3 uLC[10]; uniform float uLI[10];
   uniform vec3 uSP[4]; uniform vec3 uSE[4]; uniform vec3 uSC[4]; uniform float uSI[4];
@@ -369,6 +370,13 @@ const gridFrag = `
       float fall = exp(-dot(dlt, dlt) / (S.z * S.z * 9.0));
       float pulse = 0.7 + 0.3 * sin(uTime * 1.1 + S.w);
       col += vec3(1.0, 0.50, 0.20) * fall * pulse * 0.8;
+    }
+    // billboard spill on the street floor
+    for (int i = 0; i < 8; i++) {
+      if (uAP[i].w < 0.01) continue;
+      vec3 ld = uAP[i].xyz - vWorld;
+      float att = uAP[i].w / (1.0 + dot(ld, ld) * 0.0010);
+      col += uAC[i] * att * 0.3;
     }
     col = applyFog(col, vWorld);
     // fade the far grid into the sky's horizon glow so there is no seam:
@@ -430,6 +438,7 @@ export const cityFrag = `
   uniform vec3 uLP[10]; uniform vec3 uLC[10]; uniform float uLI[10];
   uniform vec3 uSP[4]; uniform vec3 uSE[4]; uniform vec3 uSC[4]; uniform float uSI[4];
   uniform vec4 uShaft[8];
+  uniform vec4 uAP[8]; uniform vec3 uAC[8];
   ${FOG_GLSL}
   float h11(float n) { return fract(sin(n) * 43758.5453); }
   void main() {
@@ -544,6 +553,16 @@ export const cityFrag = `
         fall *= exp(-max(vWorld.y - ${GRID_Y}.0, 0.0) * 0.018);
         float pulse = 0.7 + 0.3 * sin(uTime * 1.1 + S.w);
         col += vec3(1.0, 0.50, 0.20) * fall * pulse * 0.55;
+      }
+      // billboard spill: the nearest live boards pool their own colour on the
+      // facades they face — a sign lights the street it advertises on
+      for (int i = 0; i < 8; i++) {
+        if (uAP[i].w < 0.01) continue;
+        vec3 ld = uAP[i].xyz - vWorld;
+        float dist = length(ld);
+        float att = uAP[i].w / (1.0 + dist * dist * 0.0012);
+        float nd = max(dot(n, ld / dist), 0.0);
+        col += uAC[i] * att * nd * 0.35;
       }
       // podium band at the street end: heavier concrete, shadowed top edge
       float pod = 1.0 - smoothstep(14.0, 26.0, vWorld.y - ${GRID_Y}.0);
@@ -667,6 +686,67 @@ export const adFrag = `
     col = mix(col, vec3(0.40, 0.21, 0.11), smoothstep(60.0, 750.0, length(vWorld - cameraPosition)));
     gl_FragColor = vec4(col, 1.0);
   }`;
+
+// halo around a megaboard: additive quad behind the panel, per-instance
+// colour from the board's own style palette, faded by distance and flicker
+export function makeAdGlowMat() {
+  return new THREE.ShaderMaterial({
+    vertexShader: `
+      varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
+      void main() {
+        vUv = uv; vCol = instanceColor;
+        vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+        vW = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }`,
+    fragmentShader: `
+      uniform float uTime;
+      varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
+      void main() {
+        // the panel occupies the middle 1/1.9 of this halo quad
+        float e = max(abs(vUv.x - 0.5), abs(vUv.y - 0.5)) - 0.263;
+        float g = exp(-max(e, 0.0) * max(e, 0.0) * 110.0);
+        float halo = 0.22 * exp(-length(vUv - 0.5) * 4.5);
+        float fl = 0.85 + 0.15 * sin(uTime * 7.0 + vW.x * 0.5 + vW.y * 0.3);
+        float fd = length(vW - cameraPosition);
+        float a = (g + halo) * fl * smoothstep(900.0, 200.0, fd) * 0.75;
+        gl_FragColor = vec4(vCol * a, 1.0);
+      }`,
+    uniforms: { uTime: { value: 0 } },
+    transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
+    side: THREE.DoubleSide, fog: false,
+  });
+}
+
+export const AD_SLOTS = 8;
+// nearest live billboards, as point spills for cityFrag/gridFrag pools
+export function makeAdLightUniforms() {
+  return {
+    uAP: { value: Array.from({ length: AD_SLOTS }, () => new THREE.Vector4(0, -9999, 0, 0)) },
+    uAC: { value: Array.from({ length: AD_SLOTS }, () => new THREE.Color(0, 0, 0)) },
+  };
+}
+
+const _f21 = (x, y) => {
+  const fr = (v) => v - Math.floor(v);
+  const px = fr(x * 123.34), py = fr(y * 456.21);
+  const d = px * (px + 45.32) + py * (py + 45.32);
+  // GLSL adds the dot BEFORE fracting the product: fract((px+d)*(py+d))
+  return fr((px + d) * (py + d));
+};
+
+// mirror of adFrag's per-instance style: dead panels return null, live ones
+// return their palette colour so glow halos and light pools match the board
+export function adStyleInfo(x, y, z) {
+  const sx = x + y * 3.7, sz = z;
+  if (_f21(sx * 3.77, sz * 3.77) > 0.82) return null;
+  const s = _f21(sx * 7.31, sz * 7.31);
+  const mix3 = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+  if (s < 0.25) return mix3([1.0, 0.45, 0.12], [1.0, 0.18, 0.22], ((s * 7) % 1) >= 0.5 ? 1 : 0);
+  if (s < 0.5) return mix3([1.0, 0.55, 0.15], [0.15, 0.75, 0.65], ((s * 13) % 1) >= 0.6 ? 1 : 0);
+  if (s < 0.75) return mix3([1.0, 0.55, 0.10], [1.0, 0.20, 0.25], ((s * 5) % 1) >= 0.5 ? 1 : 0);
+  return mix3([1.0, 0.5, 0.12], [0.15, 0.75, 0.65], ((s * 3) % 1) >= 0.5 ? 1 : 0);
+}
 
 // ---- holograms: additive floating projections ----
 export const holoVert = `
@@ -862,6 +942,7 @@ export class World {
     this.depthRT.depthTexture.type = THREE.UnsignedIntType;
     this.depthMat = new THREE.MeshDepthMaterial();
     this.shaftU = makeShaftUniforms();
+    this.adLightU = makeAdLightUniforms();
 
     // temporal motion blur: the scene renders to a target, then one pass
     // feedback-blends the previous frame in (weight from speed and boost,
@@ -1060,6 +1141,7 @@ export class World {
         uHorizon: { value: new THREE.Color(0.45, 0.22, 0.10) },
         ...makeLightUniforms(),
         ...this.shaftU,
+        ...this.adLightU,
       },
       fog: false,
     });
@@ -1284,6 +1366,29 @@ export class World {
     }
   }
 
+  // ---- nearest live billboards into the shared spill uniforms ----
+  _updateAdLights(camPos) {
+    const cands = [];
+    if (this.chunkFactory) {
+      for (const rec of this.chunkFactory.chunks.values()) {
+        if (!rec.ads) continue;
+        for (const a of rec.ads) {
+          const dx = a.x - camPos.x, dy = a.y - camPos.y, dz = a.z - camPos.z;
+          cands.push([dx * dx + dy * dy + dz * dz, a]);
+        }
+      }
+    }
+    cands.sort((p, q) => p[0] - q[0]);
+    const ap = this.adLightU.uAP.value, ac = this.adLightU.uAC.value;
+    for (let i = 0; i < ap.length; i++) {
+      if (i < cands.length) {
+        const a = cands[i][1];
+        ap[i].set(a.x, a.y, a.z, a.int);
+        ac[i].setRGB(a.r, a.g, a.b);
+      } else ap[i].set(0, -9999, 0, 0);
+    }
+  }
+
   addShake(x) { this.shakeAmp = Math.min(1.2, this.shakeAmp + x); }
 
   // ---- per-frame ----
@@ -1299,8 +1404,11 @@ export class World {
     if (this.chunkFactory && !this._shaftUBound) {
       // one shared beam array for city walls, street floor and grid alike
       this.chunkFactory.cityMat.uniforms.uShaft = this.shaftU.uShaft;
+      this.chunkFactory.cityMat.uniforms.uAP = this.adLightU.uAP;
+      this.chunkFactory.cityMat.uniforms.uAC = this.adLightU.uAC;
       this._shaftUBound = true;
     }
+    this._updateAdLights(this.camera.position);
     this._updateShaftUniforms(this.camera.position);
     for (const m of this.smogMats) m.uniforms.uTime.value = this.time;
     if (this.gridMesh) this.gridMesh.material.uniforms.uTime.value = this.time;

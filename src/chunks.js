@@ -490,9 +490,20 @@ export class ChunkFactory {
         }
         const dist = Math.sqrt(bd) || 1;
         const dirX = (bx - b.x) / dist, dirZ = (bz - b.z) / dist;
-        const w = 18 + rnd() * 18, h = 8 + rnd() * 8;
-        dummy.position.set(b.x + dirX * (b.d / 2 + 1.4), b.yC + b.h * 0.3, b.z + dirZ * (b.d / 2 + 1.4));
-        dummy.lookAt(bx, dummy.position.y, bz);
+        // flush mount: buildings are axis-aligned boxes, so walk the ray from
+        // the centre out to the face it leaves through and stand the sign on
+        // that face, outward along its normal — on the outside of the wall,
+        // never embedded in it (offsetting by depth/2 along an arbitrary
+        // diagonal put half the signs inside the building)
+        const hw = b.w / 2, hd = b.d / 2;
+        const tx = hw / Math.max(Math.abs(dirX), 1e-4);
+        const tz = hd / Math.max(Math.abs(dirZ), 1e-4);
+        const fnx = tx < tz ? Math.sign(dirX) : 0;
+        const fnz = tx < tz ? 0 : Math.sign(dirZ);
+        const w = Math.min(18 + rnd() * 18, b.w - 6);
+        const h = Math.min(8 + rnd() * 8, Math.max(5, b.h * 0.38));
+        dummy.position.set(b.x + fnx * (hw + 1.4), b.yC + b.h * 0.3, b.z + fnz * (hd + 1.4));
+        dummy.rotation.set(0, Math.atan2(fnx, fnz), 0);
         dummy.scale.set(w, h, 1);
         dummy.updateMatrix();
         const info2 = adStyleInfo(dummy.position.x, dummy.position.y, dummy.position.z);

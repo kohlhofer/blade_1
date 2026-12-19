@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <title>AURORA SPIRE — Endless Drive</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <div id="vignette"></div>
+
+  <!-- endless drive chrome (screensaver shell); drive.js reveals it -->
+  <div id="driveUI" style="display:none">
+    <div id="driveMark">AURORA SPIRE<span>ENDLESS DRIVE</span></div>
+    <div id="driveDistrict"></div>
+    <div id="driveHint">CLICK FOR SOUND &nbsp;·&nbsp; M MUSIC &nbsp;·&nbsp; H HIDE UI</div>
+  </div>
+
+  <script type="module">
+    // the app is the endless generative run: one self-flying ship, no menus
+    import('/src/drive.js');
+  </script>
+</body>
+</html>

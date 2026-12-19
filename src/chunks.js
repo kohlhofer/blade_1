@@ -1,0 +1,845 @@
+// Per-chunk visuals for the endless drive: each 480 m slice of stream track
+// gets its own group of meshes (ribbon, walls, pads, gantries, pylons,
+// billboards, city blocks, light cones, holograms). Chunks attach ahead of
+// the ship and detach behind it; geometries are disposed on detach, materials
+// are shared and live for the session.
+//
+// The city is placed against the track corridor with the same four tiers the
+// fixed circuit used (coarse mass, corridor blocks, filler, canyon walls) plus
+// deliberate close passes. Placement checks clearance against the track's
+// history hash, and a threat pass kills any building a later-generated stretch
+// of track would cut through.
+import * as THREE from 'three';
+import { clamp, mulberry32 } from './util.js';
+import { DS, CHUNK_LEN, CHUNK_ST } from './stream.js';
+import {
+  trackVert, surfVert, trackFrag, wallFrag, padFrag,
+  cityVert, cityFrag, adVert, adFrag, holoVert, holoFrag,
+  fogColorUniform, FOG_DENSITY, GRID_Y, bannerTexture,
+  makeLightUniforms, LIGHT_SLOTS, STRIP_SLOTS, radialTexture, makeConeGlowMat,
+  makeShaftMat,
+} from './world.js';
+
+const WALL_H = 1.35;
+const BCELL = 96;              // building threat-hash cell (m)
+const _m4 = new THREE.Matrix4();
+const _q = new THREE.Quaternion();
+const _sc = new THREE.Vector3();
+const _pv = new THREE.Vector3();
+const ZERO_M4 = new THREE.Matrix4().makeScale(0, 0, 0);
+
+export class ChunkFactory {
+  constructor() {
+    this.chunks = new Map();   // k -> record
+    this._bHash = new Map();   // cell key -> [ent]
+    this._recent = [];         // last few chunk records (cone sourcing)
+    this._v1 = new THREE.Vector3();
+    this._shared();
+  }
+
+  // ---------------------------------------------------------------- materials
+  _shared() {
+    const fog = () => ({ uFogColor: { value: fogColorUniform() }, uFogDensity: { value: FOG_DENSITY } });
+    this.surfMat = new THREE.ShaderMaterial({
+      vertexShader: surfVert, fragmentShader: trackFrag,
+      uniforms: { uTime: { value: 0 }, uBoost: { value: 0 }, ...fog(), ...this.lightU },
+      side: THREE.DoubleSide, fog: false,
+    });
+    this.surfMat.uniforms.uFogDensity.value = 0.0010; // the ribbon keeps its lines in the murk
+    this.wallMat = new THREE.ShaderMaterial({
+      vertexShader: trackVert, fragmentShader: wallFrag,
+      uniforms: { uTime: { value: 0 }, uFlash: { value: 0 }, ...fog() },
+      transparent: true, side: THREE.DoubleSide, fog: false, depthWrite: false,
+    });
+    this.wallMat.uniforms.uFogDensity.value = 0.0010;
+    this.padMat = new THREE.ShaderMaterial({
+      vertexShader: trackVert, fragmentShader: padFrag,
+      uniforms: { uTime: { value: 0 }, ...fog() },
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
+      side: THREE.DoubleSide, fog: false,
+    });
+    this.cityMat = new THREE.ShaderMaterial({
+      vertexShader: cityVert, fragmentShader: cityFrag,
+      uniforms: { uTime: { value: 0 }, ...fog(), ...this.lightU },
+      fog: false,
+    });
+    this.adMat = new THREE.ShaderMaterial({
+      vertexShader: adVert, fragmentShader: adFrag,
+      uniforms: { uTime: { value: 0 }, ...fog() },
+      fog: false, side: THREE.DoubleSide,
+    });
+    this.holoMat = new THREE.ShaderMaterial({
+      vertexShader: holoVert, fragmentShader: holoFrag,
+      uniforms: { uTime: { value: 0 } },
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
+      side: THREE.DoubleSide, fog: false,
+    });
+    this.lightU = makeLightUniforms();
+    this.glowTex = radialTexture();
+    this.coneGlowMat = makeConeGlowMat();
+    this.shaftMat = makeShaftMat();
+    this.shaftGeo = new THREE.CylinderGeometry(1, 1, 1, 10, 1, true);
+    this.coneGeo = new THREE.ConeGeometry(1, 1, 16, 1, true);
+    this.coneGeo.translate(0, 0.5, 0); // pivot at the source
+    this.gatePostMat = new THREE.MeshStandardMaterial({ color: 0x1a1712, metalness: 0.7, roughness: 0.45, emissive: 0x2a1608, emissiveIntensity: 0.25 });
+    this.gateBeamMat = new THREE.MeshStandardMaterial({ color: 0x14110c, emissive: 0xff7a2a, emissiveIntensity: 0.45, metalness: 0.5, roughness: 0.45 });
+    this.pylonMat = new THREE.MeshStandardMaterial({ color: 0x0b0d17, metalness: 0.5, roughness: 0.55, emissive: 0x1a0f3a, emissiveIntensity: 0.5 });
+    this.frameMat = new THREE.MeshStandardMaterial({ color: 0x0d0f18, metalness: 0.6, roughness: 0.5, emissive: 0x141a30, emissiveIntensity: 0.5 });
+    this.fixtureMat = new THREE.MeshStandardMaterial({ color: 0x14121c, metalness: 0.6, roughness: 0.5, emissive: 0x1a1030, emissiveIntensity: 0.4 });
+    this.boxGeo = new THREE.BoxGeometry(1, 1, 1);
+    this.planeGeo = new THREE.PlaneGeometry(1, 1);
+    this.coneGeo = new THREE.ConeGeometry(1, 1, 12, 1, true);
+    this.mats = [this.surfMat, this.wallMat, this.padMat, this.cityMat, this.adMat, this.holoMat, this.shaftMat];
+  }
+
+  updateUniforms(time, boost, flash) {
+    this.surfMat.uniforms.uTime.value = time;
+    this.surfMat.uniforms.uBoost.value = boost;
+    this.wallMat.uniforms.uTime.value = time;
+    this.wallMat.uniforms.uFlash.value = flash;
+    this.padMat.uniforms.uTime.value = time;
+    this.cityMat.uniforms.uTime.value = time;
+    this.adMat.uniforms.uTime.value = time;
+    this.holoMat.uniforms.uTime.value = time;
+    this.shaftMat.uniforms.uTime.value = time;
+  }
+
+  // ---- real lights: pick the nearest few to the camera, flicker them,
+  // billboard their columns, and write the pool uniforms the shaders read
+  updateLights(time, camPos) {
+    const cand = [];
+    for (const rec of this.chunks.values()) {
+      for (const L of rec.lights) {
+        const dx = L.pos.x - camPos.x, dy = L.pos.y - camPos.y, dz = L.pos.z - camPos.z;
+        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (d < 750) cand.push([d, L]);
+      }
+    }
+    cand.sort((a, b) => a[0] - b[0]);
+    const n = Math.min(cand.length, LIGHT_SLOTS);
+    for (let i = 0; i < LIGHT_SLOTS; i++) {
+      if (i >= n) { this.lightU.uLI.value[i] = 0; continue; }
+      const L = cand[i][1];
+      const fl = 0.7 + 0.3 * (0.6 * Math.sin(time * L.spd + L.ph) + 0.4 * Math.sin(time * L.spd * 2.33 + L.ph * 1.7));
+      this.lightU.uLP.value[i].copy(L.pos);
+      this.lightU.uLC.value[i].copy(L.col);
+      this.lightU.uLI.value[i] = L.int * fl;
+      L.sprMat.opacity = 0.8 + 0.2 * fl;
+    }
+    // strip lights: nearest few, flickering, line-segment pools
+    const scand = [];
+    for (const rec of this.chunks.values()) {
+      for (const S of rec.strips || []) {
+        const dx = S.mid.x - camPos.x, dy = S.mid.y - camPos.y, dz = S.mid.z - camPos.z;
+        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (d < 700) scand.push([d, S]);
+      }
+    }
+    scand.sort((a, b) => a[0] - b[0]);
+    const ns = Math.min(scand.length, STRIP_SLOTS);
+    for (let i = 0; i < STRIP_SLOTS; i++) {
+      if (i >= ns) { this.lightU.uSI.value[i] = 0; continue; }
+      const S = scand[i][1];
+      const fl = 0.75 + 0.25 * Math.sin(time * S.spd + S.ph);
+      this.lightU.uSP.value[i].copy(S.pa);
+      this.lightU.uSE.value[i].copy(S.pb);
+      this.lightU.uSC.value[i].copy(S.col);
+      this.lightU.uSI.value[i] = S.int * fl;
+      S.mat.opacity = 0.85 + 0.15 * fl;
+    }
+  }
+
+  // ---------------------------------------------------------------- ribbon helper
+  // Quad strip over local stations [iA..iB]; uvFn receives (chunk, i) and the
+  // u coordinate should be absolute metres so shader patterns run seamlessly
+  // across chunk borders.
+  _ribbon(chunk, ranges, vertFn, uvFn, attrFns) {
+    const posArr = [], uvArr = [], idxArr = [];
+    const attrArrs = (attrFns || []).map(() => []);
+    let vi = 0;
+    for (const [iA, iB] of ranges) {
+      const steps = iB - iA;
+      if (steps < 1) continue;
+      for (let k = 0; k <= steps; k++) {
+        const i = iA + k;
+        const [a, b] = vertFn(chunk, i);
+        posArr.push(a.x, a.y, a.z, b.x, b.y, b.z);
+        const uv = uvFn(chunk, i);
+        uvArr.push(uv[0], uv[1], uv[2], uv[3]);
+        if (attrFns) {
+          for (let f = 0; f < attrFns.length; f++) {
+            const av = attrFns[f](chunk, i);
+            attrArrs[f].push(av[0], av[1]);
+          }
+        }
+      }
+      for (let k = 0; k < steps; k++) {
+        const base = vi + k * 2;
+        idxArr.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+      }
+      vi += (steps + 1) * 2;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(posArr, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uvArr, 2));
+    const names = ['aCurv', 'aWarn'];
+    attrArrs.forEach((arr, f) => g.setAttribute(names[f] || 'aAttr' + f, new THREE.Float32BufferAttribute(arr, 1)));
+    g.setIndex(idxArr);
+    g.computeVertexNormals();
+    return g;
+  }
+
+  _solidRanges(chunk) {
+    // inclusive station ranges [iA, iB]
+    const ranges = [];
+    let start = -1;
+    for (let i = 0; i <= CHUNK_ST; i++) {
+      const solid = i < CHUNK_ST && chunk.solid[i];
+      if (solid && start < 0) start = i;
+      if (!solid && start >= 0) {
+        if (i - 1 > start) ranges.push([start, i - 1]);
+        start = -1;
+      }
+    }
+    return ranges;
+  }
+
+  // ---------------------------------------------------------------- attach
+  attach(scene, track, chunk) {
+    const k = chunk.k;
+    if (this.chunks.has(k)) return null;
+    const rnd = mulberry32((track.seed ^ Math.imul(k + 1, 0x9e3779b1)) >>> 0);
+    const group = new THREE.Group();
+    const rec = { k, group, geos: [], blds: [], hashEnts: [], bannerMat: null };
+    this.chunks.set(k, rec);
+    const add = (mesh) => { group.add(mesh); return mesh; };
+    const keepGeo = (g) => { rec.geos.push(g); return g; };
+
+    const sAt = (i) => chunk.s0 + i * DS;
+
+    // ---- surface + walls over solid ranges
+    const solidRanges = this._solidRanges(chunk);
+    if (solidRanges.length) {
+      const surfGeo = keepGeo(this._ribbon(chunk, solidRanges,
+        (c, i) => {
+          const p = c.pos[i], r = c.right[i], w = c.width[i] / 2;
+          return [p.clone().addScaledVector(r, -w), p.clone().addScaledVector(r, w)];
+        },
+        (c, i) => [sAt(i), -1, sAt(i), 1],
+        [
+          (c, i) => [c.curv[i], c.curv[i]],
+          (c, i) => [c.warn[i], c.warn[i]],
+        ]
+      ));
+      add(new THREE.Mesh(surfGeo, this.surfMat));
+
+      for (const side of [-1, 1]) {
+        const wallGeo = keepGeo(this._ribbon(chunk, solidRanges,
+          (c, i) => {
+            const p = c.pos[i], r = c.right[i], u = c.up[i], w = c.width[i] / 2;
+            const base = p.clone().addScaledVector(r, side * w);
+            return [base, base.clone().addScaledVector(u, WALL_H)];
+          },
+          (c, i) => [sAt(i), 0, sAt(i), 1]
+        ));
+        add(new THREE.Mesh(wallGeo, this.wallMat));
+      }
+    }
+
+    // ---- boost pads
+    for (const pad of chunk.pads) {
+      const i0 = clamp(Math.ceil((pad.s0 - chunk.s0) / DS), 0, CHUNK_ST - 1);
+      const i1 = clamp(Math.floor((pad.s1 - chunk.s0) / DS), 0, CHUNK_ST - 1);
+      if (i1 <= i0) continue;
+      const geo = keepGeo(this._ribbon(chunk, [[i0, i1]],
+        (c, i) => {
+          const p = c.pos[i], r = c.right[i], u = c.up[i];
+          return [
+            p.clone().addScaledVector(r, pad.t0).addScaledVector(u, 0.07),
+            p.clone().addScaledVector(r, pad.t1).addScaledVector(u, 0.07),
+          ];
+        },
+        (c, i) => {
+          const along = clamp((sAt(i) - pad.s0) / (pad.s1 - pad.s0), 0, 1);
+          return [along, 0, along, 1];
+        }
+      ));
+      add(new THREE.Mesh(geo, this.padMat));
+    }
+
+    // ---- gantries every ~420 m (global alignment)
+    const gateEvery = 420;
+    let gs = Math.ceil((chunk.s0 - gateEvery / 2) / gateEvery) * gateEvery + gateEvery / 2;
+    for (; gs < chunk.s1; gs += gateEvery) {
+      const i = clamp(Math.round((gs - chunk.s0) / DS), 0, CHUNK_ST - 1);
+      add(this._gantry(chunk, i, null));
+    }
+
+    // ---- district boundary gantry with a name banner
+    if (chunk.boundary) {
+      const i = clamp(Math.round((chunk.boundary.s - chunk.s0) / DS), 0, CHUNK_ST - 1);
+      const mat = new THREE.MeshBasicMaterial({ map: bannerTexture(chunk.boundary.name), toneMapped: false, side: THREE.DoubleSide });
+      rec.bannerMat = mat;
+      add(this._gantry(chunk, i, mat));
+    }
+
+    // ---- pylons under the ribbon (global 44-station alignment)
+    {
+      const mats = [];
+      const n0 = chunk.nAbs0;
+      let n = n0 + ((44 - (n0 % 44)) % 44);
+      for (; n < n0 + CHUNK_ST; n += 44) {
+        const i = n - n0;
+        const p = chunk.pos[i];
+        const h = p.y - GRID_Y;
+        if (h < 6) continue;
+        _m4.compose(_pv.set(p.x, p.y - h / 2 - 0.6, p.z), _q, _sc.set(1.5, h, 1.5));
+        mats.push(_m4.clone());
+      }
+      if (mats.length) {
+        const inst = new THREE.InstancedMesh(this.boxGeo, this.pylonMat, mats.length);
+        mats.forEach((m, i) => inst.setMatrixAt(i, m));
+        inst.instanceMatrix.needsUpdate = true;
+        inst.frustumCulled = false;
+        add(inst);
+      }
+    }
+
+    // ---- city: four tiers + close passes against the corridor
+    const blds = this._city(chunk, track, rnd);
+    rec.blds = blds;
+    if (blds.length) {
+      const inst = new THREE.InstancedMesh(this.boxGeo, this.cityMat, blds.length);
+      blds.forEach((b, i) => {
+        _m4.compose(_pv.set(b.x, b.yC, b.z), _q, _sc.set(b.w, b.h, b.d));
+        inst.setMatrixAt(i, _m4);
+        b.inst = inst; b.idx = i;
+      });
+      inst.instanceMatrix.needsUpdate = true;
+      inst.frustumCulled = false;
+      inst.layers.enable(1); // occluder set for the shaft depth prepass
+      add(inst);
+      // register in the threat hash (expanded by 50 m so late track finds them)
+      blds.forEach((b) => {
+        const cx0 = Math.floor((b.x - b.w / 2 - 50) / BCELL), cx1 = Math.floor((b.x + b.w / 2 + 50) / BCELL);
+        const cz0 = Math.floor((b.z - b.d / 2 - 50) / BCELL), cz1 = Math.floor((b.z + b.d / 2 + 50) / BCELL);
+        for (let cx = cx0; cx <= cx1; cx++) {
+          for (let cz = cz0; cz <= cz1; cz++) {
+            const key = cx + ',' + cz;
+            let arr = this._bHash.get(key);
+            if (!arr) this._bHash.set(key, (arr = []));
+            const ent = { b, rec, key };
+            arr.push(ent);
+            rec.hashEnts.push(ent);
+          }
+        }
+      });
+    }
+
+    // ---- light blades: shafts standing in the canyon gaps, their shadow
+    // bands swept across the walls and floor by cityFrag/gridFrag
+    {
+      const smats = [];
+      const smeta = [];
+      const fr01 = (v) => v - Math.floor(v);
+      const d = new THREE.Object3D();
+      for (let i = 8; i < CHUNK_ST; i += 16) {
+        for (const side of [1, -1]) {
+          if (rnd() < 0.35) continue;
+          const p = chunk.pos[i];
+          const rx = chunk.right[i];
+          // half hug the corridor (read from the chase cam), half stand deep
+          const edge = rnd() < 0.5;
+          const off = edge ? chunk.width[i] / 2 + 7 + rnd() * 10
+                           : chunk.width[i] / 2 + 30 + rnd() * 40;
+          const px = p.x + rx.x * side * off, pz = p.z + rx.z * side * off;
+          const hgt = 120 + rnd() * 140;
+          // near-vertical: the beams climb out of the canyon floor
+          d.rotation.set((rnd() - 0.5) * 0.10, rnd() * Math.PI, (rnd() - 0.5) * 0.10);
+          d.position.set(px, GRID_Y + hgt / 2 - 4, pz);
+          const rad = 4 + rnd() * 6;
+          d.scale.set(rad, hgt, rad);
+          d.updateMatrix();
+          smats.push(d.matrix.clone());
+          smeta.push({ x: px, z: pz, r: rad, ph: fr01(px * 0.131 + pz * 0.071) * 6.283 });
+        }
+      }
+      if (smats.length) {
+        rec.shafts = smeta;
+        const inst = new THREE.InstancedMesh(this.shaftGeo, this.shaftMat, smats.length);
+        smats.forEach((m, i) => inst.setMatrixAt(i, m));
+        inst.instanceMatrix.needsUpdate = true;
+        inst.frustumCulled = false;
+        inst.renderOrder = 6;
+        add(inst);
+      }
+    }
+
+    // ---- megaboards + building-face ads (global 190 m board alignment)
+    {
+      const ads = [];
+      const frames = [];
+      const dummy = new THREE.Object3D();
+      const boardEvery = 190;
+      for (let j = Math.floor(chunk.s0 / boardEvery); (j + 1) * boardEvery <= chunk.s1 + boardEvery; j++) {
+        const s = j * boardEvery + boardEvery / 2;
+        if (s < chunk.s0 || s >= chunk.s1) continue;
+        const i = clamp(Math.round((s - chunk.s0) / DS), 0, CHUNK_ST - 1);
+        const side = j % 2 === 0 ? 1 : -1;
+        const w = 26 + rnd() * 16, h = 11 + rnd() * 6;
+        const p = chunk.pos[i].clone()
+          .addScaledVector(chunk.right[i], side * (chunk.width[i] / 2 + 16))
+          .addScaledVector(chunk.up[i], 11 + rnd() * 7);
+        dummy.position.copy(p);
+        dummy.lookAt(chunk.pos[i].x, p.y - 3, chunk.pos[i].z);
+        dummy.scale.set(w, h, 1);
+        dummy.updateMatrix();
+        ads.push(dummy.matrix.clone());
+        // legs down to the street + a back panel: built structures, not floating panels
+        const e = dummy.matrix.elements;
+        const rx = e[0], rz = e[2];
+        const n = chunk.pos[i].clone().sub(p); n.y = 0; n.normalize();
+        const legLen = p.y - h / 2 - GRID_Y;
+        for (const sx of [-1, 1]) {
+          dummy.rotation.set(0, 0, 0);
+          dummy.position.set(p.x + rx * sx * w * 0.35, GRID_Y + legLen / 2, p.z + rz * sx * w * 0.35);
+          dummy.scale.set(1.2, legLen, 1.2);
+          dummy.updateMatrix();
+          frames.push(dummy.matrix.clone());
+        }
+        dummy.rotation.set(0, Math.atan2(n.x, n.z), 0);
+        dummy.position.set(p.x - n.x * 0.9, p.y, p.z - n.z * 0.9);
+        dummy.scale.set(w + 2.4, h + 2.4, 0.7);
+        dummy.updateMatrix();
+        frames.push(dummy.matrix.clone());
+      }
+      // faces of corridor buildings turned toward the track
+      for (const b of blds) {
+        if (rnd() > 0.16) continue;
+        const c = track.clearance(b.x, b.z);
+        if (c.d < 130 || c.d > 520) continue;
+        // direction from building to the nearest track point (recomputed cheaply)
+        let bx = 0, bz = 0, bd = Infinity;
+        for (let i = 0; i < CHUNK_ST; i += 8) {
+          const p = chunk.pos[i];
+          const d = (p.x - b.x) ** 2 + (p.z - b.z) ** 2;
+          if (d < bd) { bd = d; bx = p.x; bz = p.z; }
+        }
+        const dist = Math.sqrt(bd) || 1;
+        const dirX = (bx - b.x) / dist, dirZ = (bz - b.z) / dist;
+        const w = 18 + rnd() * 18, h = 8 + rnd() * 8;
+        dummy.position.set(b.x + dirX * (b.d / 2 + 1.4), b.yC + b.h * 0.3, b.z + dirZ * (b.d / 2 + 1.4));
+        dummy.lookAt(bx, dummy.position.y, bz);
+        dummy.scale.set(w, h, 1);
+        dummy.updateMatrix();
+        ads.push(dummy.matrix.clone());
+      }
+      if (ads.length) {
+        const inst = new THREE.InstancedMesh(this.planeGeo, this.adMat, ads.length);
+        ads.forEach((m, i) => inst.setMatrixAt(i, m));
+        inst.instanceMatrix.needsUpdate = true;
+        inst.frustumCulled = false;
+        add(inst);
+      }
+      if (frames.length) {
+        const inst = new THREE.InstancedMesh(this.boxGeo, this.frameMat, frames.length);
+        frames.forEach((m, i) => inst.setMatrixAt(i, m));
+        inst.instanceMatrix.needsUpdate = true;
+        inst.frustumCulled = false;
+        add(inst);
+      }
+    }
+
+    // ---- holograms: one over the ribbon, sometimes one over the city
+    {
+      const holos = [];
+      const dummy = new THREE.Object3D();
+      const mid = CHUNK_ST >> 1;
+      dummy.position.copy(chunk.pos[mid]).add(new THREE.Vector3(0, 24 + rnd() * 16, 0));
+      dummy.rotation.set(0, rnd() * Math.PI, 0);
+      const sz = 14 + rnd() * 14;
+      dummy.scale.set(sz, sz, 1);
+      dummy.updateMatrix();
+      holos.push(dummy.matrix.clone());
+      if (rnd() < 0.35) {
+        const i = Math.floor(rnd() * CHUNK_ST);
+        const off = 120 + rnd() * 260;
+        const side = rnd() < 0.5 ? 1 : -1;
+        dummy.position.copy(chunk.pos[i])
+          .addScaledVector(chunk.right[i], side * off)
+          .setY(GRID_Y + 70 + rnd() * 100);
+        dummy.rotation.set(0, rnd() * Math.PI, 0);
+        dummy.scale.setScalar(14 + rnd() * 14);
+        dummy.updateMatrix();
+        holos.push(dummy.matrix.clone());
+      }
+      const inst = new THREE.InstancedMesh(this.planeGeo, this.holoMat, holos.length);
+      holos.forEach((m, i) => inst.setMatrixAt(i, m));
+      inst.instanceMatrix.needsUpdate = true;
+      inst.frustumCulled = false;
+      add(inst);
+    }
+
+    // ---- real city lights: one or two sources per chunk at street level
+    // near the corridor. Each is a flickering point of light that pools onto
+    // nearby facades and street (shader-side falloff + normal alignment, so
+    // it is occluded by the city in the way real light is), a soft
+    // billboarded column rising from its mouth, and a core glow. Few but
+    // real — the city's depth buffer and the falloff radius do the rest.
+    rec.lights = [];
+    {
+      const addLight = (pos, col, diam, h, int, s) => {
+        // volumetric-feeling cone: soft where it faces the camera, tapered at
+        // both ends, and real geometry — the city occludes it like any object
+        const coneMat = this.coneGlowMat.clone();
+        coneMat.uniforms.uColor.value.copy(col);
+        const cone = new THREE.Mesh(this.coneGeo, coneMat);
+        cone.position.copy(pos);
+        cone.scale.set(diam / 2, h, diam / 2);
+        group.add(cone);
+        const sprMat = new THREE.SpriteMaterial({
+          map: this.glowTex, color: col, transparent: true, opacity: 0.8,
+          blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+        });
+        const sprite = new THREE.Sprite(sprMat);
+        sprite.position.copy(pos).add(new THREE.Vector3(0, 2, 0));
+        sprite.scale.set(s, s * 1.35, 1);
+        group.add(sprite);
+        rec.lights.push({
+          pos, col, sprMat, coneMat,
+          int, spd: 0.5 + rnd() * 0.9, ph: rnd() * 6.28,
+        });
+      };
+
+      // street lights: a cluster per chunk at street level near the corridor
+      const nL = 2 + Math.floor(rnd() * 3);
+      for (let n = 0; n < nL; n++) {
+        const i = Math.floor(rnd() * CHUNK_ST);
+        const side = rnd() < 0.5 ? 1 : -1;
+        const off = 30 + rnd() * 50;
+        const pos = new THREE.Vector3(
+          chunk.pos[i].x + chunk.right[i].x * side * off,
+          GRID_Y + 1.5,
+          chunk.pos[i].z + chunk.right[i].z * side * off
+        );
+        const roll = rnd();
+        const col = new THREE.Color(
+          roll < 0.7 ? 1.0 : roll < 0.9 ? 0.30 : 0.95,
+          roll < 0.7 ? 0.52 : roll < 0.9 ? 0.80 : 0.25,
+          roll < 0.7 ? 0.20 : roll < 0.9 ? 0.75 : 0.20
+        );
+        // cap the column below the local ribbon: a street light whose column
+        // pokes past the track line reads as a floater from the chase cam
+        const ty = track.clearance(pos.x, pos.z).ty;
+        const hCol = clamp(ty - GRID_Y - 25 - rnd() * 60, 50, 140);
+        addLight(pos, col, 10 + rnd() * 8, hCol, 2.4 + rnd() * 1.2, 6 + rnd() * 6);
+      }
+
+      // facade lamps: anchored sources at eye level — a sconce glow mounted
+      // on a corridor-facing facade, so there is light beside the track
+      // without anything floating free of a structure
+      const nLamps = 1 + (rnd() < 0.5 ? 1 : 0);
+      for (let n = 0; n < nLamps; n++) {
+        for (let tries = 0; tries < 20; tries++) {
+          const b = blds[Math.floor(rnd() * blds.length)];
+          const c = track.clearance(b.x, b.z);
+          if (c.d < 40 || c.d > 300 || b.h < 50) continue;
+          const nx = (c.px - b.x) / (c.d || 1), nz = (c.pz - b.z) / (c.d || 1);
+          const half = (Math.abs(nx) * b.w + Math.abs(nz) * b.d) / 2 + 1.2;
+          const pos = new THREE.Vector3(
+            b.x + nx * half,
+            b.yC + (rnd() - 0.3) * b.h * 0.5,
+            b.z + nz * half
+          );
+          const roll = rnd();
+          const col = new THREE.Color(
+            roll < 0.65 ? 1.0 : roll < 0.85 ? 0.35 : 0.95,
+            roll < 0.65 ? 0.55 : roll < 0.85 ? 0.8 : 0.25,
+            roll < 0.65 ? 0.22 : roll < 0.85 ? 0.75 : 0.2
+          );
+          addLight(pos, col, 5 + rnd() * 4, 16 + rnd() * 24, 2.2 + rnd() * 1.0, 6 + rnd() * 5);
+          break;
+        }
+      }
+    }
+
+    // ---- horizontal strip lights on corridor-facing facades: big mounted
+    // fixtures — a thick bright bar on two posts — with line-segment pools so
+    // the wash runs along the facade instead of ringing a point
+    rec.strips = [];
+    if (rnd() < 0.85 && blds.length) {
+      for (let tries = 0; tries < 24; tries++) {
+        const b = blds[Math.floor(rnd() * blds.length)];
+        const c = track.clearance(b.x, b.z);
+        if (c.d < 50 || c.d > 260 || b.h < 60) continue;
+        const nx = (c.px - b.x) / (c.d || 1), nz = (c.pz - b.z) / (c.d || 1);
+        const half = (Math.abs(nx) * b.w + Math.abs(nz) * b.d) / 2 + 0.5;
+        const len = 24 + rnd() * 24;
+        const by = b.yC + (rnd() - 0.25) * b.h * 0.45;
+        const cx = b.x + nx * half, cz = b.z + nz * half;
+        const tx = -nz, tz = nx;
+        const roll = rnd();
+        const col = new THREE.Color(
+          roll < 0.6 ? 1.0 : roll < 0.85 ? 0.35 : 0.95,
+          roll < 0.6 ? 0.5 : roll < 0.85 ? 0.8 : 0.25,
+          roll < 0.6 ? 0.18 : roll < 0.85 ? 0.75 : 0.2
+        );
+        const mat = new THREE.MeshBasicMaterial({ color: col, toneMapped: false, transparent: true, opacity: 0.95 });
+        const mesh = new THREE.Mesh(this.boxGeo, mat);
+        mesh.position.set(cx, by, cz);
+        mesh.rotation.y = Math.atan2(-tz, tx);
+        mesh.scale.set(len, 1.4, 1.4);
+        group.add(mesh);
+        // the posts that make it read as a built fixture, not a floating line
+        const postLen = 8 + rnd() * 10;
+        for (const s of [-1, 1]) {
+          const post = new THREE.Mesh(this.boxGeo, this.fixtureMat);
+          post.position.set(cx + tx * s * (len / 2 - 1.5), by - 0.7 - postLen / 2, cz + tz * s * (len / 2 - 1.5));
+          post.scale.set(1.2, postLen, 1.2);
+          group.add(post);
+        }
+        rec.strips.push({
+          pa: new THREE.Vector3(cx - tx * len / 2, by, cz - tz * len / 2),
+          pb: new THREE.Vector3(cx + tx * len / 2, by, cz + tz * len / 2),
+          mid: new THREE.Vector3(cx, by, cz),
+          col, int: 1.3 + rnd() * 0.9, spd: 0.4 + rnd() * 0.8, ph: rnd() * 6.28,
+          mat,
+        });
+        break; // one strip per chunk
+      }
+    }
+
+    scene.add(group);
+    this._recent.push(rec);
+    while (this._recent.length > 3) this._recent.shift();
+    return rec;
+  }
+
+  _gantry(chunk, i, bannerMat) {
+    const grp = new THREE.Group();
+    const w = chunk.width[i] / 2 + 2.6;
+    for (const sx of [-1, 1]) {
+      const post = new THREE.Mesh(this.boxGeo, this.gatePostMat);
+      post.scale.set(0.9, 10, 0.9);
+      post.position.set(sx * w, 5, 0);
+      grp.add(post);
+    }
+    const beam = new THREE.Mesh(this.boxGeo, this.gateBeamMat);
+    beam.scale.set(w * 2 + 0.9, 1.1, 1.1);
+    beam.position.set(0, 10.2, 0);
+    grp.add(beam);
+    if (bannerMat) {
+      const banner = new THREE.Mesh(new THREE.PlaneGeometry(w * 2 - 2, 4.6), bannerMat);
+      banner.position.set(0, 12.6, 0);
+      banner.rotation.y = Math.PI; // face approaching ships
+      grp.add(banner);
+    }
+    grp.position.copy(chunk.pos[i]);
+    grp.quaternion.copy(chunk.quat[i]);
+    return grp;
+  }
+
+  // ---------------------------------------------------------------- city tiers
+  _city(chunk, track, rnd) {
+    const mats = [];   // {x, yC, z, w, h, d}
+    const density = track.districtCfgAt((chunk.s0 + chunk.s1) / 2).density;
+
+    // corridor polyline (with heights) for wall placement reach
+    const pts = [];
+    for (let i = 0; i < CHUNK_ST; i += 4) pts.push(chunk.pos[i]);
+
+    // does a box of half-reach (ex, ez) at topY clear the ribbon? Checks the
+    // global centreline history, so folds of other stretches count too.
+    const clearsRibbon = (x, z, ex, ez, topY) => {
+      const c = track.clearance(x, z);
+      if (topY < c.ty - 2) return true; // passes under the ribbon
+      const dx = c.px - x, dz = c.pz - z;
+      const l = Math.hypot(dx, dz) || 1;
+      const sup = (Math.abs(dx / l) * ex + Math.abs(dz / l) * ez) / 2;
+      const gi = clamp(Math.round(c.s / DS) - track.n0, 0, track.width.length - 1);
+      const wAt = track.width[gi] || 20;
+      return c.d - sup - wAt / 2 >= 3;
+    };
+
+    const aabb = (pad) => {
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (const p of pts) {
+        if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+        if (p.z < minZ) minZ = p.z; if (p.z > maxZ) maxZ = p.z;
+      }
+      return [minX - pad, maxX + pad, minZ - pad, maxZ + pad];
+    };
+
+    // tier 1: coarse brutalist mass to the fog line
+    {
+      const [x0, x1, z0, z1] = aabb(640);
+      for (let x = Math.floor(x0 / 62) * 62; x < x1; x += 62) {
+        for (let z = Math.floor(z0 / 62) * 62; z < z1; z += 62) {
+          const jx = x + (rnd() - 0.5) * 44;
+          const jz = z + (rnd() - 0.5) * 44;
+          if (rnd() > density) continue;
+          const r = rnd();
+          const h = 40 + r * r * 330 + (r > 0.94 ? 240 : 0);
+          const w = 22 + rnd() * 32;
+          const dp = 22 + rnd() * 32;
+          const c = track.clearance(jx, jz);
+          const topY = GRID_Y + h;
+          const faceGap = c.d - Math.hypot(w, dp) / 2;
+          if (topY > c.ty - 22 && (faceGap < 13 || topY > c.ty + 140)) continue;
+          mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
+        }
+      }
+    }
+
+    // tier 2: corridor blocks in the 300 m band hugging the ribbon
+    {
+      const [x0, x1, z0, z1] = aabb(340);
+      for (let x = Math.floor(x0 / 32) * 32; x < x1; x += 32) {
+        for (let z = Math.floor(z0 / 32) * 32; z < z1; z += 32) {
+          const jx = x + (rnd() - 0.5) * 16;
+          const jz = z + (rnd() - 0.5) * 16;
+          const c = track.clearance(jx, jz);
+          if (c.d > 300) continue;
+          if (rnd() < 0.3) continue; // streets and plazas
+          const w = 20 + rnd() * 22;
+          const dp = 20 + rnd() * 22;
+          if (c.d - Math.hypot(w, dp) / 2 < 13) continue;
+          const h = rnd() < 0.25
+            ? 8 + rnd() * rnd() * 30
+            : Math.max(14, c.ty - GRID_Y + 28 + rnd() * rnd() * 110);
+          mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
+        }
+      }
+    }
+
+    // tier 3: low filler blocks so the floor reads as city, not empty grid
+    {
+      const [x0, x1, z0, z1] = aabb(640);
+      for (let x = Math.floor(x0 / 46) * 46; x < x1; x += 46) {
+        for (let z = Math.floor(z0 / 46) * 46; z < z1; z += 46) {
+          if (rnd() < 0.42) continue;
+          const jx = x + (rnd() - 0.5) * 20;
+          const jz = z + (rnd() - 0.5) * 20;
+          const h = 8 + rnd() * rnd() * 40;
+          const w = 24 + rnd() * 30;
+          const dp = 24 + rnd() * 30;
+          const c = track.clearance(jx, jz);
+          const topY = GRID_Y + h;
+          const faceGap = c.d - Math.hypot(w, dp) / 2;
+          if (topY > c.ty - 22 && faceGap < 12) continue;
+          mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
+        }
+      }
+    }
+
+    // tier 4: canyon walls flanking the ribbon — the corridor always reads built
+    for (let i = 0; i < CHUNK_ST; i += 20) {
+      for (const side of [1, -1]) {
+        if (rnd() < 0.28) continue;
+        const w = 24 + rnd() * 22;
+        const fp = 22 + rnd() * 26;
+        const rx = Math.abs(chunk.right[i].x), rz = Math.abs(chunk.right[i].z);
+        const d = chunk.width[i] / 2 + 10 + (rx * fp + rz * w) / 2 + rnd() * 8;
+        const px = chunk.pos[i].x + chunk.right[i].x * side * d;
+        const pz = chunk.pos[i].z + chunk.right[i].z * side * d;
+        const h = Math.max(14, chunk.pos[i].y - GRID_Y + 30 + rnd() * rnd() * 110);
+        if (!clearsRibbon(px, pz, fp, w, GRID_Y + h)) continue;
+        mats.push({ x: px, yC: GRID_Y + h / 2, z: pz, w: fp, h, d: w });
+      }
+    }
+
+    // deliberate close passes: towers hugging the ribbon for canyon moments
+    for (let t = 0; t < 3; t++) {
+      const i = Math.floor(rnd() * CHUNK_ST);
+      for (const side of [1, -1]) {
+        if (rnd() < 0.22) continue;
+        const fp = 26 + rnd() * 28;
+        const rx = Math.abs(chunk.right[i].x), rz = Math.abs(chunk.right[i].z);
+        const d = chunk.width[i] / 2 + 12 + (rx + rz) * fp / 2 + rnd() * 8;
+        const px = chunk.pos[i].x + chunk.right[i].x * side * d;
+        const pz = chunk.pos[i].z + chunk.right[i].z * side * d;
+        const h = rnd() < 0.7
+          ? chunk.pos[i].y - GRID_Y + 20 + rnd() * 95
+          : 8 + rnd() * 20;
+        if (!clearsRibbon(px, pz, fp, fp, GRID_Y + h)) continue;
+        mats.push({ x: px, yC: GRID_Y + h / 2, z: pz, w: fp, h, d: fp });
+      }
+    }
+
+    // tier 5: spires — rare super-towers two to three times the usual crop,
+    // set back from the corridor so they read as skyline landmarks with
+    // beacons, never as canyon walls
+    {
+      const n = rnd() < 0.7 ? 1 : (rnd() < 0.35 ? 2 : 0);
+      for (let s = 0; s < n; s++) {
+        const i = Math.floor(rnd() * CHUNK_ST);
+        const side = rnd() < 0.5 ? 1 : -1;
+        const off = 210 + rnd() * 380;
+        const px = chunk.pos[i].x + chunk.right[i].x * side * off;
+        const pz = chunk.pos[i].z + chunk.right[i].z * side * off;
+        const c = track.clearance(px, pz);
+        if (c.d < 170) continue;
+        const h = 420 + rnd() * 480;
+        const w = 30 + rnd() * 26;
+        mats.push({ x: px, yC: GRID_Y + h / 2, z: pz, w, h, d: w * (0.7 + rnd() * 0.6) });
+      }
+    }
+
+    return mats;
+  }
+
+  // ---------------------------------------------------------------- threats
+  // Later-generated track may fold back toward already-placed city. Probe new
+  // stations against the building hash and zero out anything in the ribbon's
+  // way (buildings passing under the ribbon stay).
+  threaten(track, fromSt, toSt) {
+    for (let n = fromSt; n < toSt; n += 4) {
+      const i = n - track.n0;
+      if (i < 0 || i >= track.pos.length) continue;
+      const p = track.pos[i];
+      const key = Math.floor(p.x / BCELL) + ',' + Math.floor(p.z / BCELL);
+      const arr = this._bHash.get(key);
+      if (!arr) continue;
+      for (const ent of arr) {
+        const b = ent.b;
+        if (b.dead) continue;
+        const dx = Math.max(0, Math.abs(p.x - b.x) - b.w / 2);
+        const dz = Math.max(0, Math.abs(p.z - b.z) - b.d / 2);
+        if (dx * dx + dz * dz > 64) continue;      // 8 m clear: fine
+        const topY = b.yC + b.h / 2;
+        if (topY < p.y - 18) continue;              // passes under the ribbon
+        b.dead = true;
+        ent.b.inst.setMatrixAt(ent.b.idx, ZERO_M4);
+        ent.b.inst.instanceMatrix.needsUpdate = true;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- detach
+  detach(scene, k) {
+    const rec = this.chunks.get(k);
+    if (!rec) return;
+    this.chunks.delete(k);
+    this._recent = this._recent.filter((r) => r !== rec);
+    // purge building hash entries
+    for (const ent of rec.hashEnts) {
+      const arr = this._bHash.get(ent.key);
+      if (arr) {
+        const ix = arr.indexOf(ent);
+        if (ix >= 0) arr.splice(ix, 1);
+        if (!arr.length) this._bHash.delete(ent.key);
+      }
+    }
+    scene.remove(rec.group);
+    for (const g of rec.geos) g.dispose();
+    for (const L of rec.lights || []) { L.sprMat.dispose(); L.coneMat.dispose(); }
+    for (const S of rec.strips || []) S.mat.dispose();
+    rec.group.traverse((o) => {
+      if ((o.isMesh || o.isInstancedMesh) && o.geometry &&
+        o.geometry !== this.boxGeo && o.geometry !== this.planeGeo && o.geometry !== this.coneGeo) {
+        o.geometry.dispose();
+      }
+    });
+    if (rec.bannerMat) { rec.bannerMat.map?.dispose(); rec.bannerMat.dispose(); }
+  }
+}

@@ -1,0 +1,39 @@
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { height: 100%; overflow: hidden; background: #05030c; }
+body { font-family: 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; color: #dfe8ff; }
+
+#game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+
+#vignette {
+  position: fixed; inset: 0; pointer-events: none; z-index: 4;
+  background: radial-gradient(ellipse at center, transparent 58%, rgba(2,0,10,0.55) 100%);
+}
+
+/* ---------- endless drive chrome (screensaver shell) ---------- */
+#driveUI {
+  position: fixed; inset: 0; pointer-events: none; z-index: 5;
+  transition: opacity 1.4s ease;
+}
+body.idle { cursor: none; }
+#driveMark {
+  position: absolute; top: 20px; left: 24px;
+  font-size: 15px; font-weight: 900; font-style: italic; letter-spacing: 2px;
+  color: #fff; text-shadow: 0 0 14px rgba(0,234,255,0.7);
+}
+#driveMark span {
+  display: block; font-size: 9px; font-weight: 700; font-style: normal;
+  letter-spacing: 4px; color: #7fd4ff; margin-top: 3px;
+}
+#driveDistrict {
+  position: absolute; left: 24px; bottom: 26px;
+  font-size: 13px; font-weight: 800; letter-spacing: 3px; color: #ffd000;
+  opacity: 0; transition: opacity 0.6s ease;
+  text-shadow: 0 0 12px rgba(255,208,0,0.6);
+}
+#driveDistrict.show { opacity: 0.92; }
+#driveHint {
+  position: absolute; bottom: 26px; left: 50%; transform: translateX(-50%);
+  font-size: 11px; letter-spacing: 2px; color: #7484b8; white-space: nowrap;
+  transition: opacity 1s ease;
+}
+#driveHint.gone { opacity: 0; }

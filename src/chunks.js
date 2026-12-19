@@ -666,7 +666,7 @@ export class ChunkFactory {
         add(glow);
         (rec.holoMats || (rec.holoMats = [])).push(fm, gm);
         (rec.holoGlows || (rec.holoGlows = [])).push({
-          x: pos.x, y: pos.y, z: pos.z, int: 2.6, r: st.col[0], g: st.col[1], b: st.col[2],
+          x: pos.x, y: pos.y, z: pos.z, int: 2.6, r: st.col[0], g: st.col[1], b: st.col[2], s: st.s,
         });
       };
       const mid = CHUNK_ST >> 1;

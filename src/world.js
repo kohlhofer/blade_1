@@ -828,8 +828,22 @@ export const holoFrag = `
     // dissolve up close: flying through a projection should read as a
     // pass-through, not a flood of the lens
     a *= smoothstep(10.0, 40.0, length(vW - cameraPosition));
+    // electrical failure: once every cycle seconds the projection stutters
+    // dark with a few short blinks before relighting
+    float cyc = 18.0 + fract(s * 7.31) * 26.0;
+    float ts = mod(t + fract(s * 3.7) * cyc, cyc);
+    if (ts < 0.9) a *= mix(0.06, 1.0, step(0.5, fract(ts * 6.0)));
     gl_FragColor = vec4(hc * a * 1.7, 1.0);
   }`;
+
+// mirror of the failure envelope in the holo shaders: the spill pool dies
+// with the form it lights
+function holoFault(t, s) {
+  const cyc = 18 + ((s * 7.31) % 1) * 26;
+  const ts = (t + ((s * 3.7) % 1) * cyc) % cyc;
+  if (ts >= 0.9) return 1;
+  return (((ts * 6) % 1) >= 0.5) ? 1 : 0.06;
+}
 
 // Single source of truth for hologram style: chunks.js computes it once at
 // spawn, feeds it to the form and its halo as the uSeed uniform, and uses the
@@ -861,6 +875,7 @@ export function makeHoloGlowMat() {
       }`,
     fragmentShader: `
       uniform float uTime;
+      uniform float uSeed;
       uniform float uFogDensity;
       varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
       void main() {
@@ -870,6 +885,10 @@ export function makeHoloGlowMat() {
         float fd = length(vW - cameraPosition);
         float tr = exp(-pow(fd * uFogDensity, 2.0));
         float a = g * fl * tr * 0.55 * smoothstep(20.0, 90.0, fd);
+        // dies with the form it wraps: same failure envelope
+        float cyc = 18.0 + fract(uSeed * 7.31) * 26.0;
+        float ts = mod(uTime + fract(uSeed * 3.7) * cyc, cyc);
+        if (ts < 0.9) a *= mix(0.06, 1.0, step(0.5, fract(ts * 6.0)));
         gl_FragColor = vec4(vCol * a, 1.0);
       }`,
     uniforms: { uTime: { value: 0 }, uSeed: { value: 0 }, uFogDensity: { value: FOG_DENSITY * 0.9 } },
@@ -1509,7 +1528,8 @@ export class World {
     for (let i = 0; i < ap.length; i++) {
       if (i < out.length && i < ap.length) {
         const a = out[i][1];
-        ap[i].set(a.x, a.y, a.z, out[i][0]);
+        const wm = a.s != null ? holoFault(this.time, a.s) : 1;
+        ap[i].set(a.x, a.y, a.z, out[i][0] * wm);
         ac[i].setRGB(a.r, a.g, a.b);
       } else ap[i].set(0, -9999, 0, 0);
     }

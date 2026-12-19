@@ -231,6 +231,26 @@ export class ChunkFactory {
     return ranges;
   }
 
+  // Seal the deck slab's cross-section at a cut edge: surface, fascia and
+  // underside all stop at a jump gap, leaving the slab open so you can look
+  // inside it. One quad per cut, in the plane of the frame's right/up.
+  _capGeo(chunk, i) {
+    const p = chunk.pos[i], r = chunk.right[i], u = chunk.up[i];
+    const w = chunk.width[i] / 2 + DECK_M;
+    const a = p.clone().addScaledVector(r, -w);
+    const b = p.clone().addScaledVector(r, w);
+    const c = b.clone().addScaledVector(u, -SKIRT_H);
+    const d = a.clone().addScaledVector(u, -SKIRT_H);
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute([
+      a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z,
+      a.x, a.y, a.z, c.x, c.y, c.z, d.x, d.y, d.z,
+    ], 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0], 2));
+    g.computeVertexNormals();
+    return g;
+  }
+
   // ---------------------------------------------------------------- attach
   attach(scene, track, chunk) {
     const k = chunk.k;
@@ -299,6 +319,13 @@ export class ChunkFactory {
           (c, i) => [sAt(i), 0, sAt(i), 1]
         ));
         add(new THREE.Mesh(wallGeo, this.wallMat));
+      }
+
+      // caps at every cut edge: only ends that border a gap, since chunk
+      // boundaries always continue into the neighbouring slab
+      for (const [iA, iB] of solidRanges) {
+        if (iA > 0) add(new THREE.Mesh(keepGeo(this._capGeo(chunk, iA)), this.skirtMat));
+        if (iB < CHUNK_ST - 1) add(new THREE.Mesh(keepGeo(this._capGeo(chunk, iB)), this.skirtMat));
       }
     }
 

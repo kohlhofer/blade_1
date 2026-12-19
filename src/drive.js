@@ -214,6 +214,7 @@ addEventListener('keydown', (e) => {
     audio.musicOn = !audio.musicOn;
     if (audio.musicBus) audio.musicBus.gain.value = audio.musicOn ? 0.17 : 0;
   }
+  if (e.code === 'KeyE') audio.setSfxOn(!audio.sfxOn);
   if (e.code === 'KeyH') {
     uiHidden = !uiHidden;
     driveUI.style.opacity = uiHidden ? '0' : '';

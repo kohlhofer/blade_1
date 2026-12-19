@@ -6,6 +6,7 @@ export class AudioSys {
     this.ctx = null;
     this.muted = false;
     this.musicOn = true;
+    this.sfxOn = false;   // engine + FX stay silent until the viewer asks (E)
     this._engines = new Map();
     this._musicTimer = null;
   }
@@ -27,7 +28,7 @@ export class AudioSys {
     const d = this.noiseBuf.getChannelData(0);
     for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
 
-    this.sfx = ctx.createGain(); this.sfx.gain.value = 0.85; this.sfx.connect(this.master);
+    this.sfx = ctx.createGain(); this.sfx.gain.value = this.sfxOn ? 0.85 : 0; this.sfx.connect(this.master);
     this.musicBus = ctx.createGain(); this.musicBus.gain.value = this.musicOn ? 0.17 : 0;
     // music runs through a lowpass that opens with speed/boost: the mix gets
     // brighter exactly when the race does
@@ -45,6 +46,13 @@ export class AudioSys {
   }
 
   // ---------------- engine ----------------
+  // one gate for everything non-music: engine, wind, grind and one-shots all
+  // hang off the sfx bus, so E is a single switch for FX + engine
+  setSfxOn(on) {
+    this.sfxOn = on;
+    if (this.sfx) this.sfx.gain.value = on ? 0.85 : 0;
+  }
+
   addEngine(ship) {
     if (!this.ctx || this._engines.has(ship.id)) return;
     const ctx = this.ctx;

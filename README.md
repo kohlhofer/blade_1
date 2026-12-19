@@ -30,19 +30,22 @@ chrome fades out entirely — true screensaver behaviour.
 ## The endless track (`src/stream.js`)
 
 A turtle-driven centreline — heading, curvature and grade integrated station by
-station — with a feature machine (straights, sweeps, esses, hairpins, kinks)
+station — with a feature machine (straights, sweeps, esses, switchbacks, kinks)
 shaped per **district**. Districts run ~1.7–3.2 km each with their own
 curvature scale, elevation energy and city density; crossing one flies you
 under a gantry with the new sector's name on it, and the label crossfades in
-the corner. Heading mean-reverts toward a slowly drifting target, so the route
-wanders across the metropolis but never doubles back on itself.
+the corner.
 
-The track is a moving window in memory: samples are generated ~3.4 km ahead of
-the ship and trimmed behind it, so memory is flat no matter how long it runs.
-Curvature is rate-limited so transitions read as real racing geometry; banking,
-brake-warning boards and the AI speed profile finalise at margins behind the
-generation front (the speed profile needs 1.5 km of look-ahead because a
-braking shadow at 160 m/s runs ~1.35 km).
+The route **can never cross itself**: heading is hard-clamped to a cone around
+a slowly drifting base axis, so the along-axis coordinate strictly advances at
+every station — two stretches of centreline can never share an x. That
+guarantee is what keeps the system simple: the track lives only in a moving
+window (no centreline history, no fold-dodging state), generated ~3.4 km ahead
+of the ship and trimmed behind it, so memory is flat no matter how long it
+runs. Curvature is rate-limited so transitions read as real racing geometry;
+banking, brake-warning boards and the AI speed profile finalise at margins
+behind the generation front (the speed profile needs 1.5 km of look-ahead
+because a braking shadow at 160 m/s runs ~1.35 km).
 
 Boost pads and jump gaps are emitted per 480 m chunk once that chunk's
 curvature is complete — gaps sit in the flattest window, with a kicker impulse
@@ -54,10 +57,10 @@ Each chunk meshes its own ribbon, walls, pads, gantries, pylons, megaboards,
 holograms and city blocks; chunks attach ~2.4 km ahead (inside the fog) and
 dispose behind. The city uses the same four tiers as the fixed circuit —
 coarse brutalist mass, corridor blocks, low filler, canyon walls hugging the
-ribbon — plus deliberate close passes, all clearance-checked against a hash of
-the track's entire centreline history so towers never intersect the ribbon.
-A threat pass kills any building a later-generated stretch of track would cut
-through, so folds and S-curves stay clean.
+ribbon — plus deliberate close passes, all clearance-checked against the live
+track window (a window-scoped hash of the centreline) so towers never
+intersect the ribbon. A threat pass kills any building a later-generated
+stretch of track would cut through, so late geometry stays clean.
 
 ## Autopilot
 
@@ -73,9 +76,10 @@ self-respawn. Ship physics, banking, walls and jumps live in (`src/ship.js`).
   velocities in the track frame. Loops, banking, jumps and walls decompose
   trivially; slip-angle is also the skill loop (lateral slide charges boost).
 - **Streaming track** (`src/stream.js`): turtle centreline + feature machine,
-  parallel-transported frames de-twisted against gravity, curvature-driven
-  banking, windowed memory, per-chunk feature emission, streaming speed
-  profile with full braking-shadow look-ahead.
+  heading clamped to a drifting cone so the route provably never crosses
+  itself, parallel-transported frames de-twisted against gravity,
+  curvature-driven banking, windowed memory, per-chunk feature emission,
+  streaming speed profile with full braking-shadow look-ahead.
 - **AI** (`src/ai.js`): pure pursuit + the streaming speed profile, organic
   errors, ship avoidance.
 - **Camera** (`src/world.js`): speed-compensated chase anchor with velocity

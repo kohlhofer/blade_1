@@ -83,7 +83,9 @@ const wall = Date.now() - t0;
 console.log(`seed=${seed} sim=${minutes}min wall=${wall}ms (ensure+trim ${genMs}ms)`);
 console.log(`distance=${(ship.s / 1000).toFixed(2)}km avgV=${(sumV / nSamples).toFixed(1)}m/s minV=${minV.toFixed(1)} maxV=${maxV.toFixed(1)}`);
 console.log(`falls=${falls} respawns=${respawns} walls=${walls} scrapes=${scrapes} pads=${pads} jumps=${jumps} stalls=${stalls}`);
-console.log(`trackY range=[${minY.toFixed(1)}, ${maxY.toFixed(1)}] chunksAttached=${chunkTimes.length} live=${attached.size} histPts=${track._histPts.length} windowSlots=${track.pos.length}`);
+let histN = 0;
+for (const a of track._hist.values()) histN += a.length;
+console.log(`trackY range=[${minY.toFixed(1)}, ${maxY.toFixed(1)}] chunksAttached=${chunkTimes.length} live=${attached.size} histPts=${histN} windowSlots=${track.pos.length}`);
 console.log(`pads live=${track.pads.length} kickers live=${track.kickers.length} n0=${track.n0} nGen=${track.nGen} finV=${track.finV} finB=${track.finB}`);
 // districts seen
 const seen = new Set();

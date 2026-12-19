@@ -5,9 +5,17 @@
 // behind the ship are trimmed, everything ahead is generated on demand.
 //
 // Generation is a heading/curvature turtle with a feature machine (straights,
-// sweeps, esses, hairpins, kinks) shaped per district, plus a grade wave for
+// sweeps, esses, switchbacks, kinks) shaped per district, plus a grade wave for
 // crests and dips. Curvature is eased at a rate limit so transitions read as
 // real racing-line geometry.
+//
+// The route can never cross itself: heading is hard-clamped to a cone around
+// a slowly drifting base axis, so the along-axis coordinate strictly advances
+// at every station — two stretches of the centreline can never share an x.
+// That guarantee is what lets the track live only in a window: no centreline
+// history, no fold dodging. Building clearance runs against the live window
+// (window-scoped hash) and the city's threat pass kills any building a
+// later-generated stretch would cut through.
 //
 // Finalisation margins behind the generation front:
 //   bank / brake-warning: 200 m  (their smoothing windows are 120 / 110 m)
@@ -28,7 +36,14 @@ const FIN_V_ST = 1200;        // stations: speed-profile finalisation margin (15
 const TRIM_BEHIND = 450;      // stations kept behind the ship before trimming
 const PROF_MULT = 1.16;
 const KR = 0.00014;           // curvature change rate limit (per metre)
-const HIST_CELL = 128;        // metres, building-clearance history hash
+const HIST_CELL = 128;        // metres, building-clearance hash cell (live window)
+// Heading cone: the turtle's azimuth stays inside base ± CONE, and the base
+// axis itself drifts slowly within ± BASE_AMP. BASE_AMP + CONE < π/2 keeps
+// cos(theta) > 0 at every station, so x strictly increases and the
+// centreline can never cross itself.
+const CONE = 0.87;            // rad (~50°): local wander around the base axis
+const BASE_AMP = 0.61;        // rad (~35°): base-axis drift amplitude
+const BASE_OMEGA = 0.00021;   // rad/m: base-axis drift rate (~30 km wavelength)
 
 const DISTRICT_NAMES = [
   'OLD HARBOUR', 'NEON MILE', 'FOUNDRY DISTRICT', 'SPINE ROAD', 'LOWER VISTA',
@@ -61,9 +76,9 @@ export class StreamTrack {
     this.width = []; this.bank = []; this.curv = []; this.warn = [];
     this.solid = []; this.vprof = [];
 
-    // building-clearance history: every 8th station, hashed for fast queries
+    // building clearance: every 8th station of the LIVE window, hashed for
+    // fast queries; evicted in trim() as points fall behind the ship
     this._hist = new Map();
-    this._histPts = [];
 
     this._g = {
       x: 0, y: 12, z: 0,
@@ -71,11 +86,11 @@ export class StreamTrack {
       kappa: 0, kappaT: 0,    // signed curvature, track convention (+ = left turn)
       featLeft: 0,
       pending: null,          // queued follow-up feature (esses)
-      headingT: 0,            // mean-reversion target azimuth
+      headingT: 0,            // mean-reversion target azimuth (inside the cone)
+      base: 0,                // base-axis azimuth: slow drift, cone centre
       grade: 0,
       roll: 0, rollLen: 1, rollLeft: 0,   // crest/dip pulse state
       wFrom: 21, wTarget: 21, wCur: 21, wTrans: 200, wHold: 600, wLeft: 0,
-      esc: false, escT: 0, escSign: 1, escY: 0, prevDh: null,
       rnd: mulberry32(this.seed),
       up: new THREE.Vector3(0, 1, 0),
     };
@@ -151,10 +166,13 @@ export class StreamTrack {
       len = 110 + r() * 130;
       const R2 = R1 * (0.8 + r() * 0.5);
       g.pending = { k: -k * (R1 / R2), len: 110 + r() * 130 };
-    } else if (roll < 0.85) {                // hairpin
-      const R = 62 + r() * 34;
-      k = (dir / R) * Math.min(cs, 1.15);
-      len = 70 + r() * 70;
+    } else if (roll < 0.85) {               // switchback: a hard committed turn
+      // toward the far side of the heading cone. A true hairpin needs >90° of
+      // turn and would fold the route back on itself; this is the tightest
+      // corner the never-cross guarantee allows.
+      const R = 78 + r() * 42;
+      k = (dir / R) * Math.min(cs, 1.12);
+      len = 110 + r() * 110;
     } else {                                 // kink
       const R = 240 + r() * 260;
       k = (dir / R) * cs;
@@ -170,56 +188,36 @@ export class StreamTrack {
       g.rollLen = 220 + r() * 320;
       g.rollLeft = g.rollLen;
     }
-    // heading target: local wander plus a slow global drift, so the route
-    // varies across the city but never doubles back on itself
+    // heading target: local wander, clamped to the cone around the base axis
     if (r() < 0.55) {
-      const drift = 0.35 * Math.sin(this.nGen * DS * 0.00021 + g.pdrift);
-      g.headingT = g.theta + (r() - 0.5) * 1.5 + drift * 0.5;
+      g.headingT = clamp(g.theta + (r() - 0.5) * 1.5, g.base - CONE, g.base + CONE);
     }
-  }
-
-  // nearest OLD centreline point, plus whether ANY old point lands inside
-  // the same-height shell: checking only the nearest lets a second point
-  // violate unobserved. The recent wake behind us is excluded — it is always
-  // the nearest point and would mask the fold we dodge.
-  _nearestOld() {
-    const g = this._g;
-    const curS = this.nGen * DS;
-    const ch = Math.cos(g.theta), sh = Math.sin(g.theta);
-    let bx = 0, bz = 0, bd = Infinity, bdy = 0;
-    let hit = false;
-    for (let h = this._histPts.length - 1; h >= 0; h--) {
-      const pt = this._histPts[h];
-      const dx = pt[0] - g.x, dz = pt[2] - g.z;
-      if (curS - pt[3] < 150 && dx * ch + dz * sh < 0) continue;
-      const d = dx * dx + dz * dz;
-      if (d < bd) { bd = d; bx = dx; bz = dz; bdy = pt[1] - g.y; }
-      if (d < 2025 && Math.abs(pt[1] - g.y) < 40) hit = true; // 45 m shell
-    }
-    return { dh: Math.sqrt(bd), bx, bz, bdy, hit };
   }
 
   _step() {
     const g = this._g;
+    const s = this.nGen * DS;
+    // base axis: the route's average direction, drifting on a ~30 km wave.
+    // |base| + CONE < π/2, so theta never reaches ±90° and x strictly
+    // increases — the never-cross guarantee.
+    g.base = BASE_AMP * Math.sin(s * BASE_OMEGA + g.pdrift);
     if (g.featLeft <= 0) this._pickFeature();
     g.featLeft -= DS;
 
-    // Fold mitigation lives in _appendStation: a bounded vertical-dodge
-    // episode (esc) for fast head-on approaches to old track, planning to
-    // cross 110 m above or below it. No rejection — forbidding a shell
-    // around old track traps a self-wandering route — and no lateral veer,
-    // which orbited the route around old track and curled it back on itself.
-
-    // eased curvature (rate-limited) + heading mean reversion
+    // eased curvature (rate-limited) + heading mean reversion, then a hard
+    // clamp to the cone: a feature that over-turns rides the cone edge until
+    // the next feature pulls it back, which reads as a long committed corner
     g.kappa += clamp(g.kappaT - g.kappa, -KR * DS, KR * DS);
-    const pull = clamp((g.headingT - g.theta) * 0.0011, -0.005, 0.005);
+    const tgt = clamp(g.headingT, g.base - CONE, g.base + CONE);
+    const pull = clamp((tgt - g.theta) * 0.0011, -0.005, 0.005);
     g.theta -= (g.kappa + pull) * DS;
+    if (g.theta < g.base - CONE) g.theta = g.base - CONE;
+    else if (g.theta > g.base + CONE) g.theta = g.base + CONE;
 
     // elevation: grade wave + band reversion, eased. The wave carries three
     // wavelengths (crests ~1 km, dips ~2 km, long rolls ~6 km) under a slow
     // envelope, so some stretches run flat and others climb and dive hard.
-    const D = this.districtCfgAt(this.nGen * DS);
-    const s = this.nGen * DS;
+    const D = this.districtCfgAt(s);
     const env = 0.5 + 0.5 * Math.sin(s * 0.00063 + g.ph3);
     const wave = D.yAmp * env * (
       0.075 * Math.sin(s * 0.0031 + g.ph1) +
@@ -228,8 +226,6 @@ export class StreamTrack {
     );
     const center = 18 + D.yAmp * 20;
     let gt = wave;
-    // fold escape: servo toward the committed clear band while it is held
-    if (g.esc) gt = clamp(wave * 0.25 + clamp((g.escY - g.y) * 0.012, -0.55, 0.55), -0.55, 0.55);
     // roller pulse: sin-shaped grade burst in or out over its length
     if (g.rollLeft > 0) {
       const prog = 1 - g.rollLeft / g.rollLen;
@@ -242,7 +238,7 @@ export class StreamTrack {
     if (g.y > 115) gt -= 0.18;
     else if (g.y < -15) gt += 0.18;
     else gt += (center - g.y) * 0.0006;
-    gt = clamp(gt, g.esc ? -0.5 : -0.24, g.esc ? 0.5 : 0.24);
+    gt = clamp(gt, -0.24, 0.24);
     g.grade += (gt - g.grade) * 0.03;
 
     const c = Math.cos(g.theta), sn = Math.sin(g.theta);
@@ -274,31 +270,6 @@ export class StreamTrack {
   _appendStation() {
     const raw = this._step();
     const g = this._g;
-    // fold mitigation, no rejection: forbidding a shell around old track
-    // traps a self-wandering route (escape gaps smaller than the shell block
-    // every exit), and a lateral veer orbits the route around old track and
-    // curls it back on itself — both measured. What remains is a bounded
-    // vertical dodge: on a fast head-on approach to an old stretch, plan to
-    // cross 110 m above or below it, so the meeting reads as a flyover or
-    // underpass. The episode is station-budgeted so it cannot become a mode.
-    if (this._histPts.length > 48) {
-      const nr = this._nearestOld();
-      // closing rate: head-on meetings need to be predicted, because at 300
-      // m/s a 150 m trigger is gone in half a second; parallel near passes
-      // (closing ~0) must NOT arm the servo or the rollers flatten
-      const closing = g.prevDh == null ? 0 : (g.prevDh - nr.dh) / DS;
-      g.prevDh = nr.dh;
-      // plan the crossing height: park 110 m above/below the old stretch by
-      // the time we reach it, so the meeting reads as a flyover/underpass
-      const imminent = (nr.dh < 450 && closing > 150) || nr.dh < 200;
-      if (!g.esc && imminent) {
-        g.esc = true;
-        g.escT = 360;   // ~450 m of travel: enough to open the band, no longer
-        const sign = nr.bdy >= 0 ? 1 : -1;
-        g.escY = clamp(g.y + nr.bdy - sign * 110, -20, 110);
-      }
-      if (g.esc && --g.escT <= 0) g.esc = false;
-    }
     const tan = new THREE.Vector3(raw.tx, raw.ty, raw.tz);
     this.pos.push(new THREE.Vector3(raw.x, raw.y, raw.z));
     this.tan.push(tan);
@@ -330,25 +301,10 @@ export class StreamTrack {
     this.vprof.push(0);     // finalised later
     this.nGen++;
 
-    // clearance history for building placement (every 8th station = 10 m)
+    // clearance points for building placement (every 8th station = 10 m),
+    // live-window scoped: trim() evicts them as they fall behind the ship
     if (this.nGen % 8 === 0) {
       const pt = [raw.x, raw.y, raw.z, this.nGen * DS];
-      this._histPts.push(pt);
-      const key = Math.floor(pt[0] / HIST_CELL) + ',' + Math.floor(pt[2] / HIST_CELL);
-      let arr = this._hist.get(key);
-      if (!arr) this._hist.set(key, (arr = []));
-      arr.push(pt);
-      if (this._histPts.length > 15000) this._rebuildHist();
-    }
-  }
-
-  _rebuildHist() {
-    // keep the last 100 km of centreline; the turtle's heading reversion makes
-    // older history irrelevant, and a bounded hash keeps long sessions light
-    const keep = this._histPts.slice(-10000);
-    this._histPts = keep;
-    this._hist.clear();
-    for (const pt of keep) {
       const key = Math.floor(pt[0] / HIST_CELL) + ',' + Math.floor(pt[2] / HIST_CELL);
       let arr = this._hist.get(key);
       if (!arr) this._hist.set(key, (arr = []));
@@ -356,7 +312,7 @@ export class StreamTrack {
     }
   }
 
-  // nearest centreline history point to (x, z), for building clearance:
+  // nearest live-window centreline point to (x, z), for building clearance:
   // {d, ty, px, pz, s} — distance, track height, point coords, station metres
   clearance(x, z) {
     const cx = Math.floor(x / HIST_CELL), cz = Math.floor(z / HIST_CELL);
@@ -510,12 +466,20 @@ export class StreamTrack {
       arr.splice(0, cut);
     }
     this.n0 += cut;
-    const cutoff = shipS - 600;
+    const cutoff = shipS - 500;
     if (this.pads.length && this.pads[0].s1 < cutoff) {
       this.pads = this.pads.filter((p) => p.s1 >= cutoff);
     }
     if (this.kickers.length && this.kickers[0].s1 < cutoff) {
       this.kickers = this.kickers.filter((p) => p.s1 >= cutoff);
+    }
+    // evict clearance points that have left the window (kept inside the trim
+    // margin so clearance() never maps an evicted station back into the arrays)
+    for (const [key, arr] of this._hist) {
+      let w = 0;
+      for (let i = 0; i < arr.length; i++) if (arr[i][3] >= cutoff) arr[w++] = arr[i];
+      arr.length = w;
+      if (!w) this._hist.delete(key);
     }
   }
 
@@ -544,7 +508,7 @@ export class StreamTrack {
 
     // --- jump: 16% of chunks, at the flattest window with margin from edges.
     // The score weighs the whole approach (80 m), not just the lip: a gap
-    // straight after a hairpin gets launched under-speed and the arc falls
+    // straight after a switchback gets launched under-speed and the arc falls
     // short into the void.
     if (r() < 0.16) {
       const mLo = aSlot + Math.round(120 / DS);

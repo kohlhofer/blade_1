@@ -346,6 +346,7 @@ export class ChunkFactory {
       let n = n0 + ((44 - (n0 % 44)) % 44);
       for (; n < n0 + CHUNK_ST; n += 44) {
         const i = n - n0;
+        if (!chunk.solid[i]) continue;   // nothing to carry inside a jump gap
         const p = chunk.pos[i];
         const h = p.y - GRID_Y;
         if (h < 6) continue;

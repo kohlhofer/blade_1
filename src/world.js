@@ -1449,7 +1449,7 @@ export class World {
         .addScaledVector(fwd, 12 + 26 * sn)
         .addScaledVector(up, 1.2);
       this.camLook.lerp(lookDesired, 1 - Math.exp(-15 * dt));
-      targetFov = 70 + 22 * sn + (player.boostActive ? 4 : 0) + player.draft * 3;
+      targetFov = 70 + 22 * sn + (player.boostActive ? 4 : 0);
       const rollT = player.visRoll * 0.5;
       this.camRoll = damp(this.camRoll, rollT, 6, dt);
       // camera up rides the track frame so banks and the loop read as banks

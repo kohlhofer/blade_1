@@ -1,14 +1,12 @@
 import { clamp, wrapAngle } from './util.js';
 
-
+// The self-play brain: pure pursuit on the streaming track, aiming for boost
+// pads' lanes, with the streaming speed profile as its throttle/brake target.
+// Occasional organic mistakes keep the run human.
 export class AIController {
   constructor(track, seed = 1) {
     this.tr = track;
     this.seed = seed;
-    this.rbMult = 1; // rubber-band multiplier, set by main
-    this.paceMult = 1; // per-pilot personality, set by main
-    this.tactic = 'pace'; // pace | block | late
-    this.brakeLag = 0;    // late brakers hold the brake a few m/s longer
     this.mistake = 0;     // seconds of organic error remaining
     this.mistakeKind = 0; // 0 lock-up, 1 loose steer
   }
@@ -18,13 +16,12 @@ export class AIController {
     return (Math.sin(s * 0.013 + p) * 0.6 + Math.sin(s * 0.0317 + p * 2.3) * 0.4) * 0.5;
   }
 
-  // profile: speed profile Float32Array; others: array of ships; playerShip: Ship|null
-  update(ship, dt, profile, others, playerShip) {
-    const tr = this.tr, L = tr.length;
+  update(ship, dt) {
+    const tr = this.tr;
     const vh = Math.max(ship.vf, 0);
     const look = clamp(16 + vh * 0.55, 26, 115);
 
-    // organic error: weaker pilots lock up or get loose now and then
+    // organic error: lock up or get loose now and then
     if (this.mistake > 0) this.mistake -= dt;
     else if (Math.random() < (1 - (ship.aiSkill || 1)) * dt * 0.45) {
       this.mistake = 0.5 + Math.random() * 0.6;
@@ -32,14 +29,6 @@ export class AIController {
     }
 
     let targetT = tr.lineT(ship.s + look);
-
-    // blockers defend the line against whoever is breathing on their tail
-    if (this.tactic === 'block' && playerShip && !playerShip.finished && !playerShip.falling) {
-      const dp = tr.deltaS(ship.s, playerShip.s); // >0 player ahead
-      if (dp < 0 && dp > -26 && Math.abs(playerShip.t - ship.t) < 2.6 && Math.abs(playerShip.y - ship.y) < 2.4) {
-        targetT += clamp(playerShip.t - ship.t, -2.6, 2.6) * 0.85;
-      }
-    }
 
     // aim for the next boost pad's lane when it's in range: boost is earned
     // by aiming, and the AI lines up for it too
@@ -49,20 +38,6 @@ export class AIController {
         const c = (p.t0 + p.t1) / 2;
         targetT += clamp(c - targetT, -3.5, 3.5);
         break;
-      }
-    }
-
-    // --- avoid other ships ---
-    let brakeOverride = 0;
-    for (const o of others) {
-      if (o === ship || o.finished) continue;
-      const ds = tr.deltaS(ship.s, o.s);
-      if (ds > 0 && ds < 26 && Math.abs(o.t - ship.t) < 2.5 && Math.abs(o.y - ship.y) < 2.6) {
-        const side = ship.t >= o.t ? 1 : -1;
-        targetT += side * 3.2;
-        const lim = ship.frame.width / 2 - 1.4;
-        targetT = clamp(targetT, -lim, lim);
-        if (ds < 10 && ship.vf > o.vf) brakeOverride = Math.max(brakeOverride, 0.6);
       }
     }
 
@@ -81,30 +56,17 @@ export class AIController {
     let steer = clamp(-yawErr * 2.1 + ship.vt * 0.012 + skillNoise, -1, 1);
     if (this.mistake > 0 && this.mistakeKind === 1) steer = clamp(steer + this.bias(ship.s * 1.7 + 9) * 2.5, -1, 1);
 
-    // --- speed target ---
-    // race mode: precomputed profile array indexed by sample; endless mode:
-    // the streaming track answers speedAt()/curvAt() directly (no profile)
-    let vt, cv;
-    if (profile) {
-      const n = tr.count;
-      const i = Math.floor((((ship.s % L) + L) % L) / tr.ds) % n;
-      vt = profile[i] * this.rbMult * this.paceMult;
-      cv = Math.abs(tr.curv[i]);
-    } else {
-      vt = tr.speedAt(ship.s) * this.rbMult * this.paceMult;
-      cv = Math.abs(tr.curvAt(ship.s));
-    }
-    let throttle = 0.85, brake = brakeOverride;
-    const lag = this.brakeLag;
+    // --- speed target: the streaming track answers speedAt()/curvAt() ---
+    const vt = tr.speedAt(ship.s);
+    const cv = Math.abs(tr.curvAt(ship.s));
+    let throttle = 0.85, brake = 0;
     if (ship.vf < vt + 2) throttle = 1;
-    else if (ship.vf > vt + 4 + lag) { brake = Math.max(brake, 1); throttle = 0.05; }
+    else if (ship.vf > vt + 4) { brake = Math.max(brake, 1); throttle = 0.05; }
     else if (ship.vf > vt + 1) { brake = Math.max(brake, 0.4); throttle = 0.4; }
     if (this.mistake > 0 && this.mistakeKind === 0) { brake = Math.max(brake, 0.8); throttle *= 0.4; }
 
-    // --- boost on straights; aces also fire it straight out of a tow ---
-    let boost = false;
-    if (ship.boost > 0.55 && cv < 0.0035 && vh > ship.cls.vmax * 0.7) boost = true;
-    else if ((ship.aiSkill || 0) >= 0.95 && ship.draft > 0.5 && cv < 0.004) boost = true;
+    // --- boost on straights ---
+    const boost = ship.boost > 0.55 && cv < 0.0035 && vh > ship.cls.vmax * 0.7;
 
     return { steer, throttle, brake, boost };
   }

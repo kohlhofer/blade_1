@@ -53,7 +53,7 @@ while (t < endT) {
     if ((k + 1) * CHUNK_LEN < ship.s - detachMargin) { attached.delete(k); }
   }
 
-  const c = ctl.update(ship, dt, null, [ship], null);
+  const c = ctl.update(ship, dt);
   const ev = [];
   ship.update(dt, c, ev);
   for (const e of ev) {

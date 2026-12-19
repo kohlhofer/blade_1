@@ -44,11 +44,6 @@ export class AudioSys {
     this._grindF = gf;
   }
 
-  setMuted(m) {
-    this.muted = m;
-    if (this.master) this.master.gain.value = m ? 0 : 0.9;
-  }
-
   // ---------------- engine ----------------
   addEngine(ship) {
     if (!this.ctx || this._engines.has(ship.id)) return;
@@ -68,14 +63,6 @@ export class AudioSys {
     nz.connect(nf).connect(ng).connect(this.sfx);
     o1.start(); o2.start(); sub.start(); nz.start();
     this._engines.set(ship.id, { g, filt, o1, o2, sub, ng, nf });
-  }
-
-  removeEngine(ship) {
-    const e = this._engines.get(ship.id);
-    if (!e) return;
-    try { e.o1.stop(); e.o2.stop(); e.sub.stop(); } catch (_) { /* noop */ }
-    e.g.disconnect(); e.ng.disconnect();
-    this._engines.delete(ship.id);
   }
 
   updateEngine(ship, dt, focus) {
@@ -162,55 +149,12 @@ export class AudioSys {
     const i = clamp(intensity, 0, 1);
     this._noise(0.22, 'bandpass', 1500 + 1800 * i, 500, 0.1 + 0.14 * i, 3.5);
   }
-  nearMiss(pan = 0) {
-    // whoosh pans to the side the rival passed on
-    let out = this.sfx;
-    if (this.ctx.createStereoPanner) {
-      const p = this.ctx.createStereoPanner();
-      p.pan.value = clamp(pan, -1, 1) * 0.8;
-      p.connect(this.sfx);
-      out = p;
-    }
-    this._noise(0.3, 'bandpass', 3200, 700, 0.3, 1.4, out);
-    this._blip(980, 0.12, 0.14, 'square', 0.02);
-  }
-
   // continuous wall grind; x 0..1, sn normalised speed
   setGrind(x, sn) {
     if (!this.ctx || !this.grindG) return;
     const t = this.ctx.currentTime;
     this.grindG.gain.setTargetAtTime(x * 0.13, t, 0.06);
     this._grindF.frequency.setTargetAtTime(900 + 2600 * sn, t, 0.1);
-  }
-  draftOut() {
-    this._blip(520, 0.14, 0.16, 'sawtooth');
-    this._blip(780, 0.2, 0.16, 'square', 0.07);
-    this._noise(0.35, 'bandpass', 600, 3000, 0.2, 1.0);
-  }
-  rocket() {
-    this._noise(0.7, 'bandpass', 400, 4200, 0.4, 1.1);
-    this._blip(110, 0.5, 0.25, 'sawtooth');
-    this._blip(220, 0.4, 0.18, 'square', 0.06);
-  }
-  posChange(up) {
-    if (up) { this._blip(660, 0.1, 0.16, 'square'); this._blip(990, 0.14, 0.16, 'square', 0.08); }
-    else { this._blip(440, 0.1, 0.14, 'square'); this._blip(330, 0.16, 0.14, 'square', 0.08); }
-  }
-  cleanLap() {
-    [784, 988, 1175].forEach((f, i) => this._blip(f, 0.16, 0.16, 'triangle', i * 0.07));
-  }
-  silk() {
-    this._blip(880, 0.1, 0.14, 'triangle');
-    this._blip(1320, 0.16, 0.14, 'triangle', 0.07);
-  }
-
-  lap() { this._blip(660, 0.12, 0.2); this._blip(880, 0.16, 0.2, 'square', 0.1); }
-  finalLap() { this._blip(660, 0.1, 0.22); this._blip(880, 0.1, 0.22, 'square', 0.09); this._blip(1320, 0.22, 0.24, 'square', 0.18); }
-  count(n) { this._blip(n > 0 ? 440 : 880, n > 0 ? 0.16 : 0.5, 0.3, 'square'); }
-  finish() {
-    const seq = [523, 659, 784, 1046, 1318];
-    seq.forEach((f, i) => this._blip(f, 0.3, 0.22, 'square', i * 0.09));
-    this._noise(0.7, 'highpass', 2000, 6000, 0.15);
   }
   respawn() { this._blip(180, 0.3, 0.15, 'sawtooth'); this._noise(0.3, 'bandpass', 300, 1800, 0.2); }
 

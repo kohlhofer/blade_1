@@ -153,7 +153,7 @@ function updateCameraMode(dt) {
 function step(dt) {
   manageChunks();
   scrapeCd -= dt; driftCd -= dt;
-  const ctrl = ai.update(player, dt, null, [player], null);
+  const ctrl = ai.update(player, dt);
   const events = [];
   player.update(dt, ctrl, events);
   handleEvents(events);

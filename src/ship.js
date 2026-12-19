@@ -27,16 +27,6 @@ export class Ship {
     this.yaw = 0;
     this.vf = 0; this.vt = 0; this.vy = 0;
 
-    this.lap = 0;            // 0 = before first crossing, 1.. = on lap n
-    this.crossedStart = false;
-    this.lastCrossS = 0;
-    this.lapStartT = 0;
-    this.finished = false;
-    this.finishTime = null;
-    this.lapTimes = [];
-    this.bestLap = null;
-    this.progress = 0;       // meters, for standings
-
     this.boost = 0.5;        // 0..1 meter
     this.boostActive = false;
     this.boostTimer = 0;     // pad boost time left
@@ -44,7 +34,7 @@ export class Ship {
 
     this.falling = false; this.fallT = 0;
     this.grounded = true;
-    this.stuckT = 0; this.wrongT = 0;
+    this.stuckT = 0;
     this.invulnT = 0;
 
     this.visRoll = 0; this.visPitch = 0; // visual-only tilt (damped)
@@ -52,18 +42,8 @@ export class Ship {
     this.brakeGlow = 0;    // 0..1 brake-light flare (visual + readability)
     this.gripPenT = 0;     // grip loss timer after a heavy impact
 
-    // feel / reward state
-    this.draft = 0;          // 0..1 slipstream behind a rival
-    this.drift = 0;          // 0..1 current slide intensity
-    this.driftT = 0;         // seconds of sliding this race
-    this.raceT = 0;          // set by main each frame
-    this.splits = [];        // checkpoint times of current lap
-    this._cpNext = 0;
-    this._lapSplitsDone = null; // checkpoint times of the lap just finished
-    this.bestSplits = null;  // checkpoint times of best lap
-    this.lapDirty = false;   // wall/fall since last lap line
-    this.cleanLaps = 0;
-    this.stats = { top: 0, pads: 0, nearMiss: 0, air: 0, wallHits: 0, falls: 0, drifts: 0 };
+    // feel state
+    this.drift = 0;        // 0..1 current slide intensity
 
     this._frame = {};
     this._worldPos = new THREE.Vector3();
@@ -74,24 +54,16 @@ export class Ship {
   }
 
   reset(s, t) {
-    this.s = ((s % this.track.length) + this.track.length) % this.track.length;
+    this.s = s;
     this.t = t; this.y = 0.0;
     this.yaw = 0;
     this.vf = 0; this.vt = 0; this.vy = 0;
-    this.lap = 0; this.crossedStart = false; this.lastCrossS = this.s;
-    this.lapStartT = 0;
-    this.finished = false; this.finishTime = null;
-    this.lapTimes = []; this.bestLap = null;
     this.boost = 0.5; this.boostActive = false; this.boostTimer = 0; this.padCd = 0;
     this.falling = false; this.fallT = 0;
-    this.stuckT = 0; this.wrongT = 0; this.invulnT = 0;
+    this.stuckT = 0; this.invulnT = 0;
     this.visRoll = 0; this.visPitch = 0; this.airT = 0;
     this.brakeGlow = 0; this.gripPenT = 0;
-    this.draft = 0; this.drift = 0; this.driftT = 0;
-    this.splits = []; this._cpNext = 0; this.bestSplits = null;
-    this._lapSplitsDone = null; this.lapDirty = false; this.cleanLaps = 0;
-    this.stats = { top: 0, pads: 0, nearMiss: 0, air: 0, wallHits: 0, falls: 0, drifts: 0 };
-    this.progress = this.s - this.track.length;
+    this.drift = 0;
     this._updateWorld();
   }
 
@@ -99,7 +71,7 @@ export class Ship {
     this.t = 0; this.y = 1.0; this.vy = 0; this.yaw = 0;
     this.vf = clamp(Math.max(this.vf, 40), 40, 85);
     this.vt = 0;
-    this.falling = false; this.stuckT = 0; this.wrongT = 0;
+    this.falling = false; this.stuckT = 0;
     if (this._armed) this._armed.clear();
     this.invulnT = 1.4;
     this._updateWorld();
@@ -108,15 +80,12 @@ export class Ship {
   // ctrl: {steer, throttle, brake, boost}; returns array of events
   update(dt, ctrl, events) {
     const tr = this.track;
-    const L = tr.length;
 
     const fp = tr.frameAt(this.s, this._fp || (this._fp = {}));
 
-    if (this.finished) ctrl = { steer: 0, throttle: 0.3, brake: 0, boost: false };
-
     if (this.falling) {
       this.fallT -= dt;
-      this.s = ((this.s + this.vf * dt * 0.5) % L + L) % L;
+      this.s += this.vf * dt * 0.5;
       this.vy -= 40 * dt;
       this.y += this.vy * dt;
       if (this.fallT <= 0) { this.respawn(); events.push({ type: 'respawn', ship: this }); }
@@ -137,9 +106,9 @@ export class Ship {
     const rate = this.cls.steer * 2.1 * speedFac * (this.grounded ? 1 : 0.42);
     this.yaw -= ctrl.steer * rate * dt;
 
-    // --- thrust along heading (draft tightens the tow and cuts drag) ---
+    // --- thrust along heading ---
     const cy = Math.cos(this.yaw), sy = Math.sin(this.yaw);
-    let acc = this.cls.accel * ctrl.throttle * (1 + 0.18 * this.draft);
+    let acc = this.cls.accel * ctrl.throttle;
     if (this.boostActive) acc *= 1.62;
     if (this.boostTimer > 0) acc *= 1.3;
     this.vf += acc * cy * dt;
@@ -153,7 +122,7 @@ export class Ship {
     }
 
     // --- drag (quadratic + linear; slipstream slips through the air) ---
-    const drag = (0.05 * vh + 0.0021 * vh * vh) * (1 - 0.24 * this.draft);
+    const drag = 0.05 * vh + 0.0021 * vh * vh;
     if (vh > 0.01) {
       const k = Math.max(0, 1 - (drag * dt) / vh);
       this.vf *= k; this.vt *= k;
@@ -218,9 +187,7 @@ export class Ship {
       this.drift += (dTarget - this.drift) * clamp(dt * 6, 0, 1);
       if (this.drift > 0.05) {
         this.boost = Math.min(1, this.boost + 0.22 * this.drift * dt);
-        this.driftT += dt;
       }
-      if (this.drift > 0.3) this.stats.drifts += dt;
     } else {
       // air: barely any grip, slight yaw authority already applied
       const vLong = this.vf * cy + this.vt * sy;
@@ -229,7 +196,6 @@ export class Ship {
       this.vf = vLong * cy - nLat * sy;
       this.vt = vLong * sy + nLat * cy;
       this.airT += dt;
-      this.stats.air += dt;
       this.drift = 0;
     }
 
@@ -240,46 +206,9 @@ export class Ship {
     }
 
     // --- integrate ---
-    const sBefore = this.s;
     this.s += this.vf * dt;
     this.t += this.vt * dt;
     this.y += this.vy * dt;
-    if (vh > this.stats.top) this.stats.top = vh;
-
-    // --- lap line crossing ---
-    if (this.s >= L) {
-      const dist = this.s - this.lastCrossS;
-      this.s -= L;
-      if (this.vf > 2) {
-        if (!this.crossedStart) {
-          this.crossedStart = true; this.lastCrossS = 0.5; this.lap = 1;
-          events.push({ type: 'cross', ship: this, n: 1, first: true });
-        } else if (dist > L * 0.68) {
-          this.lap++; this.lastCrossS = 0.5;
-          this._lapSplitsDone = this.splits.slice();
-          this.splits = []; this._cpNext = 0;
-          events.push({ type: 'cross', ship: this, n: this.lap });
-        }
-      }
-    } else if (this.s < 0) {
-      this.s += L;
-      this.lastCrossS = L - 0.5; // prevent cheap re-crossing
-    }
-
-    // --- checkpoint splits (drive the live delta timer) ---
-    const dS = tr.deltaS(sBefore, this.s);
-    if (!this.falling && dS > 0 && dS < 80) {
-      const cps = tr.checkpoints;
-      while (this._cpNext < cps.length) {
-        const rel = tr.deltaS(sBefore, cps[this._cpNext]);
-        if (rel > 0 && rel <= dS) {
-          const splitT = this.raceT - this.lapStartT;
-          this.splits.push(splitT);
-          this._cpNext++;
-          events.push({ type: 'cp', ship: this, i: this._cpNext - 1, t: splitT });
-        } else break;
-      }
-    }
 
     // --- ground / gap ---
     if (this.y <= 0) {
@@ -291,7 +220,6 @@ export class Ship {
         this.falling = true; this.fallT = 2.0;
         this.vy = Math.min(this.vy, -4);
         this.boost = Math.max(0, this.boost - 0.2);
-        this.stats.falls++;
         events.push({ type: 'fall', ship: this });
       }
     }
@@ -308,7 +236,6 @@ export class Ship {
         this.vt = -this.vt * 0.25;
         this.vf *= 0.92; // wall rides cost real speed
         if (impact > 4.5) {
-          this.stats.wallHits++;
           events.push({ type: 'wall', ship: this, power: impact, side });
         } else if (impact > 1.2) {
           events.push({ type: 'scrape', ship: this, power: impact, side });
@@ -331,7 +258,6 @@ export class Ship {
       this.boostTimer = 1.5;
       this.boost = Math.min(1, this.boost + 0.34);
       this.padCd = 0.6;
-      this.stats.pads++;
       events.push({ type: 'pad', ship: this });
     }
 
@@ -340,7 +266,6 @@ export class Ship {
       this.stuckT += dt;
       if (this.stuckT > 2.2) { this.respawn(); events.push({ type: 'respawn', ship: this }); }
     } else this.stuckT = 0;
-    if (this.vf < -6) this.wrongT += dt; else this.wrongT = Math.max(0, this.wrongT - dt * 2.5);
 
     // --- leaving the ground (ramp lip / crest): keep world momentum ---
     this._kickT = Math.max(0, (this._kickT || 0) - dt);
@@ -390,9 +315,6 @@ export class Ship {
     const k = 1 - Math.exp(-6 * dt);
     this.visRoll += (rollT - this.visRoll) * k;
     this.visPitch += (pitchT - this.visPitch) * k;
-
-    // progress for standings
-    this.progress = (this.lap - 1) * L + this.s;
 
     this._updateWorld();
     return events;

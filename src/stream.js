@@ -50,8 +50,7 @@ export class StreamTrack {
   constructor(seed = 1) {
     this.seed = seed >>> 0;
     this.ds = DS;
-    this.length = 1e9;        // sentinel: ship.js lap arithmetic never fires
-    this.checkpoints = [];
+    this.length = 1e9;        // sentinel: the drive never laps a fixed circuit
     this.pads = [];           // live boost pads {s0,s1,t0,t1}
     this.kickers = [];        // live jump lips {s0,s1,k}
     this.name = 'ENDLESS DRIVE';

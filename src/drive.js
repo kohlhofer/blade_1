@@ -253,7 +253,7 @@ requestAnimationFrame(frame);
 // debug hooks
 window.__drive = {
   track, world, factory, player, ai, audio, seed,
-  get state() { return { s: player.s, v: player.vf, camMode, chunks: attached.size }; },
+  get state() { return { s: player.s, v: player.vf, camMode, chunks: attached.size, pr: world._pr }; },
   // pose helpers for screenshots: run the sim forward, or force a flyby now
   ff: (secs) => { for (let t = 0; t < secs; t += 1 / 60) step(1 / 60); },
   flyby: () => { flyby = { s: player.s + 120, t0: runT }; camMode = 'flyby'; world.flybyS = flyby.s; },

@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { clamp, damp, lerp, mulberry32, smoothstep } from './util.js';
 
+// debug flags for perf triage on weak machines: #low caps pixel ratio and
+// thins the city; #nopool kills the spill pool; see chunks.js for #noholo/#nohalo
+const HASH_LOW = location.hash.includes('low');
+const HASH_NOPool = location.hash.includes('nopool');
+
 // Blade Runner grade: the city lives in smog. Fog is warm brown haze, denser
 // than a clear night, so towers dissolve into light instead of neon edges.
 export const FOG_COLOR = 0x3a2412;
@@ -1043,7 +1048,14 @@ export class World {
   constructor(canvas, track) {
     this.track = track;
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+    // adaptive resolution: hold framerate on weak machines by trading
+    // sharpness, recover it when there is headroom
+    this._prCap = HASH_LOW ? 1 : Math.min(devicePixelRatio, 1.75);
+    this._pr = this._prCap;
+    this.renderer.setPixelRatio(this._pr);
+    this._fpsS = 60;
+    this._prT = 0;
+    this._lastNow = performance.now();
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.02;
 
@@ -1484,6 +1496,10 @@ export class World {
 
   // ---- nearest live billboards and holograms into the shared spill uniforms
   _updateAdLights(camPos, dt) {
+    if (HASH_NOPool) {
+      for (const v of this.adLightU.uAP.value) v.set(0, -9999, 0, 0);
+      return;
+    }
     const cands = [];
     if (this.chunkFactory) {
       for (const rec of this.chunkFactory.chunks.values()) {
@@ -1541,6 +1557,25 @@ export class World {
   update(dt, ships, player, camMode, paused) {
     this.time += dt;
     const tr = this.track;
+
+    // adaptive resolution: the dt above is clamped by the frame loop, so the
+    // fps estimate uses the real clock. Step the pixel ratio down when the
+    // machine cannot hold framerate, back up when it can.
+    const now = performance.now();
+    const rdt = (now - this._lastNow) / 1000;
+    this._lastNow = now;
+    if (rdt > 0 && rdt < 1) this._fpsS += (1 / rdt - this._fpsS) * 0.06;
+    this._prT += dt;
+    if (this._prT > 1.5) {
+      this._prT = 0;
+      let pr = this._pr;
+      if (this._fpsS < 28) pr = Math.max(0.6, pr - 0.25);
+      else if (this._fpsS > 52) pr = Math.min(this._prCap, pr + 0.25);
+      if (pr !== this._pr) {
+        this._pr = pr;
+        this.renderer.setPixelRatio(pr);
+      }
+    }
 
     // uniforms
     if (this.chunkFactory) {

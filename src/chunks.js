@@ -23,6 +23,10 @@ import {
 } from './world.js';
 
 const WALL_H = 1.35;
+// debug flags for perf triage on weak machines (see world.js for #low/#nopool)
+const HASH_LOW = location.hash.includes('low');
+const HASH_NOHOLO = location.hash.includes('noholo');
+const HASH_NOHALO = location.hash.includes('nohalo');
 const DECK_M = 2.4;           // deck margin outside the rails: the inset verge
 const SKIRT_H = 3.4;          // fascia depth under the deck edge
 const BCELL = 96;              // building threat-hash cell (m)
@@ -612,20 +616,22 @@ export class ChunkFactory {
           x: m.p.x - m.nx * 3, y: m.p.y, z: m.p.z - m.nz * 3,
           int: m.int, r: m.col[0], g: m.col[1], b: m.col[2],
         }));
-        const ginst = new THREE.InstancedMesh(this.planeGeo, this.adGlowMat, adMeta.length);
-        const gm = new THREE.Matrix4(), gs = new THREE.Vector3(), gp = new THREE.Vector3();
-        adMeta.forEach((m, i) => {
-          gp.set(m.p.x - m.nx * 0.35, m.p.y, m.p.z - m.nz * 0.35);
-          gs.set(m.w * 2.6, m.h * 2.6, 1);
-          gm.compose(gp, m.q, gs);
-          ginst.setMatrixAt(i, gm);
-          ginst.setColorAt(i, new THREE.Color(m.col[0], m.col[1], m.col[2]));
-        });
-        ginst.instanceMatrix.needsUpdate = true;
-        if (ginst.instanceColor) ginst.instanceColor.needsUpdate = true;
-        ginst.frustumCulled = false;
-        ginst.renderOrder = 5;
-        add(ginst);
+        if (!HASH_NOHALO) {
+          const ginst = new THREE.InstancedMesh(this.planeGeo, this.adGlowMat, adMeta.length);
+          const gm = new THREE.Matrix4(), gs = new THREE.Vector3(), gp = new THREE.Vector3();
+          adMeta.forEach((m, i) => {
+            gp.set(m.p.x - m.nx * 0.35, m.p.y, m.p.z - m.nz * 0.35);
+            gs.set(m.w * 2.6, m.h * 2.6, 1);
+            gm.compose(gp, m.q, gs);
+            ginst.setMatrixAt(i, gm);
+            ginst.setColorAt(i, new THREE.Color(m.col[0], m.col[1], m.col[2]));
+          });
+          ginst.instanceMatrix.needsUpdate = true;
+          if (ginst.instanceColor) ginst.instanceColor.needsUpdate = true;
+          ginst.frustumCulled = false;
+          ginst.renderOrder = 5;
+          add(ginst);
+        }
       }
       if (frames.length) {
         const inst = new THREE.InstancedMesh(this.boxGeo, this.frameMat, frames.length);
@@ -638,7 +644,7 @@ export class ChunkFactory {
 
     // ---- holograms: solid 3D projections — one over the ribbon, often one
     // over the city; big and bright enough to read as landmarks
-    {
+    if (!HASH_NOHOLO) {
       const spawn = (pos, sz) => {
         // one style value per hologram, fed to form + halo + spill: they
         // cannot drift apart because they read the same number
@@ -844,7 +850,8 @@ export class ChunkFactory {
   // ---------------------------------------------------------------- city tiers
   _city(chunk, track, rnd) {
     const mats = [];   // {x, yC, z, w, h, d}
-    const density = track.districtCfgAt((chunk.s0 + chunk.s1) / 2).density;
+    const density = track.districtCfgAt((chunk.s0 + chunk.s1) / 2).density
+      * (HASH_LOW ? 0.6 : 1);
 
     // corridor polyline (with heights) for wall placement reach
     const pts = [];

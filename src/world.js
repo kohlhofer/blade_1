@@ -319,7 +319,7 @@ const gridFrag = `
   varying vec3 vWorld;
   uniform float uTime;
   uniform vec4 uShaft[8];
-  uniform vec4 uAP[8]; uniform vec3 uAC[8];
+  uniform vec4 uAP[16]; uniform vec3 uAC[16];
   uniform vec3 uLine; uniform vec3 uMajor; uniform vec3 uHorizon;
   uniform vec3 uLP[10]; uniform vec3 uLC[10]; uniform float uLI[10];
   uniform vec3 uSP[4]; uniform vec3 uSE[4]; uniform vec3 uSC[4]; uniform float uSI[4];
@@ -372,7 +372,7 @@ const gridFrag = `
       col += vec3(1.0, 0.50, 0.20) * fall * pulse * 0.8;
     }
     // billboard spill on the street floor
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 16; i++) {
       if (uAP[i].w < 0.01) continue;
       vec3 ld = uAP[i].xyz - vWorld;
       float att = uAP[i].w / (1.0 + dot(ld, ld) * 0.00025);
@@ -438,7 +438,7 @@ export const cityFrag = `
   uniform vec3 uLP[10]; uniform vec3 uLC[10]; uniform float uLI[10];
   uniform vec3 uSP[4]; uniform vec3 uSE[4]; uniform vec3 uSC[4]; uniform float uSI[4];
   uniform vec4 uShaft[8];
-  uniform vec4 uAP[8]; uniform vec3 uAC[8];
+  uniform vec4 uAP[16]; uniform vec3 uAC[16];
   ${FOG_GLSL}
   float h11(float n) { return fract(sin(n) * 43758.5453); }
   void main() {
@@ -556,7 +556,7 @@ export const cityFrag = `
       }
       // billboard spill: the nearest live boards pool their own colour on the
       // facades they face — a sign lights the street it advertises on
-      for (int i = 0; i < 8; i++) {
+      for (int i = 0; i < 16; i++) {
         if (uAP[i].w < 0.01) continue;
         vec3 ld = uAP[i].xyz - vWorld;
         float dist = length(ld);
@@ -740,7 +740,7 @@ export function makeAdGlowMat() {
   });
 }
 
-export const AD_SLOTS = 8;
+export const AD_SLOTS = 16;
 // nearest live billboards, as point spills for cityFrag/gridFrag pools
 export function makeAdLightUniforms() {
   return {
@@ -1464,7 +1464,7 @@ export class World {
   }
 
   // ---- nearest live billboards and holograms into the shared spill uniforms
-  _updateAdLights(camPos) {
+  _updateAdLights(camPos, dt) {
     const cands = [];
     if (this.chunkFactory) {
       for (const rec of this.chunkFactory.chunks.values()) {
@@ -1479,11 +1479,37 @@ export class World {
       }
     }
     cands.sort((p, q) => p[0] - q[0]);
+    // Per-source eased intensity: slot membership changes discretely as the
+    // car moves, and a hard swap blinks the wash on at full strength. Each
+    // source eases toward its rank-faded target instead, so entering and
+    // leaving the pool crossfades.
+    const ease = this._adEase || (this._adEase = new Map());
+    const k = Math.min(1, dt * 4);
+    const out = [];
+    const mark = new Set();
+    for (let i = 0; i < cands.length && i < 40; i++) {
+      const a = cands[i][1];
+      const key = a.x + ',' + a.y + ',' + a.z;
+      mark.add(key);
+      const fade = i < 10 ? 1 : i < 16 ? (16 - i) / 6 : 0;
+      const st = ease.get(key);
+      const e0 = st ? st.e : 0;
+      const e = e0 + (a.int * fade - e0) * k;
+      ease.set(key, { a, e });
+      if (e > 0.004) out.push([e, a]);
+    }
+    for (const [key, st] of [...ease]) {
+      if (mark.has(key)) continue;
+      const e = st.e * Math.max(0, 1 - dt * 4);
+      if (e < 0.004) ease.delete(key);
+      else { ease.set(key, { a: st.a, e }); out.push([e, st.a]); }
+    }
+    out.sort((p, q) => q[0] - p[0]);
     const ap = this.adLightU.uAP.value, ac = this.adLightU.uAC.value;
     for (let i = 0; i < ap.length; i++) {
-      if (i < cands.length) {
-        const a = cands[i][1];
-        ap[i].set(a.x, a.y, a.z, a.int);
+      if (i < out.length && i < ap.length) {
+        const a = out[i][1];
+        ap[i].set(a.x, a.y, a.z, out[i][0]);
         ac[i].setRGB(a.r, a.g, a.b);
       } else ap[i].set(0, -9999, 0, 0);
     }
@@ -1508,7 +1534,7 @@ export class World {
       this.chunkFactory.cityMat.uniforms.uAC = this.adLightU.uAC;
       this._shaftUBound = true;
     }
-    this._updateAdLights(this.camera.position);
+    this._updateAdLights(this.camera.position, dt);
     this._updateShaftUniforms(this.camera.position);
     for (const m of this.smogMats) m.uniforms.uTime.value = this.time;
     if (this.gridMesh) this.gridMesh.material.uniforms.uTime.value = this.time;

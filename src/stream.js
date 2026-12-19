@@ -75,6 +75,9 @@ export class StreamTrack {
       grade: 0,
       roll: 0, rollLen: 1, rollLeft: 0,   // crest/dip pulse state
       wFrom: 21, wTarget: 21, wCur: 21, wTrans: 200, wHold: 600, wLeft: 0,
+      avoidSign: 0,
+      avoidK: 0, avoidKT: 0, esc: false, escSign: 1, escY: 0,
+      detour: false, rejects: 0,
       rnd: mulberry32(this.seed),
       up: new THREE.Vector3(0, 1, 0),
     };
@@ -177,15 +180,82 @@ export class StreamTrack {
     }
   }
 
+  // nearest OLD centreline point. The recent wake behind us is excluded —
+  // it is always the nearest point and would mask the fold we dodge.
+  _nearestOld() {
+    const g = this._g;
+    const curS = this.nGen * DS;
+    const ch = Math.cos(g.theta), sh = Math.sin(g.theta);
+    let bx = 0, bz = 0, bd = Infinity, bdy = 0;
+    for (let h = this._histPts.length - 1; h >= 0; h--) {
+      const pt = this._histPts[h];
+      const dx = pt[0] - g.x, dz = pt[2] - g.z;
+      if (curS - pt[3] < 150 && dx * ch + dz * sh < 0) continue;
+      const d = dx * dx + dz * dz;
+      if (d < bd) { bd = d; bx = dx; bz = dz; bdy = pt[1] - g.y; }
+    }
+    return { dh: Math.sqrt(bd), bx, bz, bdy };
+  }
+
   _step() {
     const g = this._g;
     if (g.featLeft <= 0) this._pickFeature();
     g.featLeft -= DS;
+    // detour: hard turn away from the old ribbon while a rejected station
+    // keeps the route out of its shell
+    if (g.detour) {
+      const nr = this._nearestOld();
+      const away = Math.atan2(-nr.bz, -nr.bx);
+      let diff = away - g.theta;
+      diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+      g.kappaT = clamp(diff * 0.05, -0.016, 0.016);
+      g.headingT = g.theta + clamp(diff, -2, 2);
+    }
+
+    // fold avoidance: an old stretch of centreline sitting close by at a
+    // similar height means two ribbons would cross in the air (or graze with
+    // no clearance). Two escapes, applied together: steer the heading away,
+    // and diverge vertically (a flyover reads as structure, a same-height
+    // crossing reads as a bug). The trigger is early on purpose — at speed a
+    // late turn cannot open a lateral gap in time.
+    g.avoidSign = 0;
+    if (this._histPts.length > 48) {
+      // only old stretches count: our own recent path behind us is always
+      // the nearest point and would mask the fold we are trying to dodge.
+      // A tight loop can close within 400 m of path distance, so the skip
+      // is "recent AND behind", not a flat path-distance cut.
+      const curS = this.nGen * DS;
+      const { dh, bx, bz, bdy } = this._nearestOld();
+      // both escapes trigger on horizontal proximity alone: a 3D crossing
+      // converges in height and plan together, so any |dy| gate would only
+      // arm when it is already too late to steer out
+      if (dh < 400) {
+        const away = Math.atan2(-bz, -bx);
+        let diff = away - g.theta;
+        diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+        const k = 1 - dh / 400;
+        // the escape turn lives in its own integrand: kappaT belongs to the
+        // feature machine and gets overwritten every few hundred metres,
+        // which used to zero the escape before it could complete
+        g.avoidKT = clamp(diff, -2, 2) * 0.015 * k;
+      } else {
+        g.avoidKT = 0;
+      }
+      // committed flyover: a height-band servo held until the old stretch is
+      // behind us. Only the boxed-in failsafe arms it now — committing on
+      // mere proximity fired on every near pass and flattened the elevation
+      // character, and the reject shell below is the actual guarantee.
+      if (g.esc) {
+        if (dh > 700 || Math.abs(bdy) > 160) g.esc = false;
+      }
+      if (g.esc) g.avoidSign = g.escSign;
+      g.avoidK += clamp(g.avoidKT - g.avoidK, -4 * KR * DS, 4 * KR * DS);
+    }
 
     // eased curvature (rate-limited) + heading mean reversion
     g.kappa += clamp(g.kappaT - g.kappa, -KR * DS, KR * DS);
     const pull = clamp((g.headingT - g.theta) * 0.0011, -0.005, 0.005);
-    g.theta -= (g.kappa + pull) * DS;
+    g.theta -= (g.kappa + g.avoidK + pull) * DS;
 
     // elevation: grade wave + band reversion, eased. The wave carries three
     // wavelengths (crests ~1 km, dips ~2 km, long rolls ~6 km) under a slow
@@ -200,6 +270,8 @@ export class StreamTrack {
     );
     const center = 18 + D.yAmp * 20;
     let gt = wave;
+    // fold escape: servo toward the committed clear band while it is held
+    if (g.esc) gt = clamp(wave * 0.25 + clamp((g.escY - g.y) * 0.012, -0.55, 0.55), -0.55, 0.55);
     // roller pulse: sin-shaped grade burst in or out over its length
     if (g.rollLeft > 0) {
       const prog = 1 - g.rollLeft / g.rollLen;
@@ -212,7 +284,7 @@ export class StreamTrack {
     if (g.y > 115) gt -= 0.18;
     else if (g.y < -15) gt += 0.18;
     else gt += (center - g.y) * 0.0006;
-    gt = clamp(gt, -0.24, 0.24);
+    gt = clamp(gt, g.esc ? -0.5 : -0.24, g.esc ? 0.5 : 0.24);
     g.grade += (gt - g.grade) * 0.03;
 
     const c = Math.cos(g.theta), sn = Math.sin(g.theta);
@@ -244,6 +316,26 @@ export class StreamTrack {
   _appendStation() {
     const raw = this._step();
     const g = this._g;
+    // fold rejection: the new station is not recorded yet. If its position
+    // lands inside the old ribbon's shell, drop it and detour — the route
+    // then never enters old space at all, so clearance holds by construction.
+    if (this._histPts.length > 48) {
+      const nr = this._nearestOld();
+      if (nr.dh < 70) {
+        g.rejects = (g.rejects || 0) + 1;
+        g.detour = true;
+        // failsafe: boxed in for 500 m of rejected stations, cross anyway
+        // but vertically, as a committed flyover
+        if (g.rejects > 500) {
+          g.detour = false;
+          g.esc = true;
+          g.escSign = nr.bdy >= 0 ? -1 : 1;
+          g.escY = clamp(nr.bdy + g.y + g.escSign * 85, -20, 110);
+        }
+        return;
+      }
+      if (g.detour && nr.dh > 150) { g.detour = false; g.rejects = 0; }
+    }
     const tan = new THREE.Vector3(raw.tx, raw.ty, raw.tz);
     this.pos.push(new THREE.Vector3(raw.x, raw.y, raw.z));
     this.tan.push(tan);
@@ -317,8 +409,9 @@ export class StreamTrack {
         }
       }
     }
-    if (!best) return { d: Infinity, ty: 0, px: x, pz: z, s: 0 };
-    return { d: Math.sqrt(bd), ty: best[1], px: best[0], pz: best[2], s: best[3] };
+    if (!best) return { d: Infinity, ty: 0, px: x, pz: z, s: 0, w: 20 };
+    const wi = this.width[clamp(Math.round(best[3] / DS) - this.n0, 0, this.width.length - 1)];
+    return { d: Math.sqrt(bd), ty: best[1], px: best[0], pz: best[2], s: best[3], w: wi || 20 };
   }
 
   // ---------------------------------------------------------------- finalising

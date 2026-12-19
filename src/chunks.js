@@ -728,9 +728,8 @@ export class ChunkFactory {
       const dx = c.px - x, dz = c.pz - z;
       const l = Math.hypot(dx, dz) || 1;
       const sup = (Math.abs(dx / l) * ex + Math.abs(dz / l) * ez) / 2;
-      const gi = clamp(Math.round(c.s / DS) - track.n0, 0, track.width.length - 1);
-      const wAt = track.width[gi] || 20;
-      return c.d - sup - wAt / 2 >= 3;
+      // deck edge = width/2 + margin, so keep half the box outside it
+      return c.d - sup - c.w / 2 >= 5;
     };
 
     const aabb = (pad) => {
@@ -757,7 +756,7 @@ export class ChunkFactory {
           const c = track.clearance(jx, jz);
           const topY = GRID_Y + h;
           const faceGap = c.d - Math.hypot(w, dp) / 2;
-          if (topY > c.ty - 22 && (faceGap < 13 || topY > c.ty + 140)) continue;
+          if (topY > c.ty - 22 && (faceGap < c.w / 2 + 6 || topY > c.ty + 140)) continue;
           mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
         }
       }
@@ -775,7 +774,7 @@ export class ChunkFactory {
           if (rnd() < 0.3) continue; // streets and plazas
           const w = 20 + rnd() * 22;
           const dp = 20 + rnd() * 22;
-          if (c.d - Math.hypot(w, dp) / 2 < 13) continue;
+          if (c.d - Math.hypot(w, dp) / 2 < c.w / 2 + 6) continue;
           const h = rnd() < 0.25
             ? 8 + rnd() * rnd() * 30
             : Math.max(14, c.ty - GRID_Y + 28 + rnd() * rnd() * 110);
@@ -798,7 +797,7 @@ export class ChunkFactory {
           const c = track.clearance(jx, jz);
           const topY = GRID_Y + h;
           const faceGap = c.d - Math.hypot(w, dp) / 2;
-          if (topY > c.ty - 22 && faceGap < 12) continue;
+          if (topY > c.ty - 22 && faceGap < c.w / 2 + 5) continue;
           mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
         }
       }

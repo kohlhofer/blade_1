@@ -19,7 +19,7 @@ import {
   fogColorUniform, FOG_DENSITY, GRID_Y, bannerTexture,
   makeLightUniforms, LIGHT_SLOTS, STRIP_SLOTS, radialTexture, makeConeGlowMat,
   makeShaftMat, skirtFrag, makeAdGlowMat, adStyleInfo, HOLO_GEOS,
-  makeHoloGlowMat, holoStyle,
+  makeHoloGlowMat, holoStyle, tunnelFrag, phosFrag,
 } from './world.js';
 
 const WALL_H = 1.35;
@@ -30,6 +30,21 @@ const HASH_NOHALO = location.hash.includes('nohalo');
 const DECK_M = 2.4;           // deck margin outside the rails: the inset verge
 const SKIRT_H = 3.4;          // fascia depth under the deck edge
 const BCELL = 96;              // building threat-hash cell (m)
+const fr01 = (v) => v - Math.floor(v);
+// Tunnel bores: occasional phosphor-lit tubes through the city — about one
+// cell in five carries a 900-2400 m bore.
+const TUN_CELL = 2400;
+function tunnelAt(s) {
+  const cell = Math.floor(s / TUN_CELL);
+  if (fr01(cell * 7.31 + 0.17) > 0.22) return null;
+  const s0 = cell * TUN_CELL + 500;
+  return [s0, s0 + 900 + fr01(cell * 3.77 + 2.3) * 1500];
+}
+// Plaza pockets: rarer and deeper openings — whole blocks of the city quiet
+// down on top of the density pockets.
+function plazaAt(s) {
+  return fr01(Math.floor(s / 1600) * 5.13 + 9.1) < 0.16;
+}
 // Density pockets: the city breathes along the route. Smooth value noise over
 // ~800 m cells, shaped so it dwells at its extremes — open gaps and plazas on
 // one end, packed canyon on the other. A pure function of s, so chunks
@@ -121,6 +136,17 @@ export class ChunkFactory {
     this.planeGeo = new THREE.PlaneGeometry(1, 1);
     this.coneGeo = new THREE.ConeGeometry(1, 1, 12, 1, true);
     this.mats = [this.surfMat, this.wallMat, this.padMat, this.cityMat, this.adMat, this.holoMat, this.shaftMat];
+    this.tunnelMat = new THREE.ShaderMaterial({
+      vertexShader: trackVert, fragmentShader: tunnelFrag,
+      uniforms: { ...fog() },
+      side: THREE.DoubleSide, fog: false,
+    });
+    this.phosMat = new THREE.ShaderMaterial({
+      vertexShader: trackVert, fragmentShader: phosFrag,
+      uniforms: { uTime: { value: 0 }, ...fog() },
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
+      side: THREE.DoubleSide, fog: false,
+    });
     this.holoGlowMat = makeHoloGlowMat();
   }
 
@@ -136,6 +162,7 @@ export class ChunkFactory {
     this.shaftMat.uniforms.uTime.value = time;
     this.adGlowMat.uniforms.uTime.value = time;
     this.holoGlowMat.uniforms.uTime.value = time;
+    this.phosMat.uniforms.uTime.value = time;
   }
 
   // ---- real lights: pick the nearest few to the camera, flicker them,
@@ -223,6 +250,29 @@ export class ChunkFactory {
     return g;
   }
 
+  // Seal the bore's arch ring at a tunnel mouth: walls + ceiling polygon,
+  // deck left open so the ship enters and leaves through it.
+  _tunnelCap(chunk, i) {
+    const p = chunk.pos[i], r = chunk.right[i], u = chunk.up[i];
+    const w = chunk.width[i] / 2 + 3;
+    const WH = 14;
+    const pts = [
+      p.clone().addScaledVector(r, -w).addScaledVector(u, -1),
+      p.clone().addScaledVector(r, -w).addScaledVector(u, WH),
+      p.clone().addScaledVector(u, WH + 2),
+      p.clone().addScaledVector(r, w).addScaledVector(u, WH),
+      p.clone().addScaledVector(r, w).addScaledVector(u, -1),
+    ];
+    const pos = [];
+    for (const q of pts) pos.push(q.x, q.y, q.z);
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 0, 1, 0.5, 1, 1, 1, 1, 0], 2));
+    g.setIndex([0, 1, 2, 0, 2, 3, 0, 3, 4]);
+    g.computeVertexNormals();
+    return g;
+  }
+
   _solidRanges(chunk) {
     // inclusive station ranges [iA, iB]
     const ranges = [];
@@ -270,6 +320,61 @@ export class ChunkFactory {
     const keepGeo = (g) => { rec.geos.push(g); return g; };
 
     const sAt = (i) => chunk.s0 + i * DS;
+
+    // ---- tunnel bore: phosphor-lit tube around the ribbon where the route
+    // dips through the city. The shell clears every building tier on its own
+    // (walls stand 3 m out, ceiling 16 m over the deck, tiers keep 5-6 m of
+    // plan clearance), so the city placement needs no tunnel awareness.
+    const tun = tunnelAt(chunk.s0 + CHUNK_LEN / 2);
+    let tunRange = null;
+    if (tun) {
+      const i0 = clamp(Math.ceil((tun[0] - chunk.s0) / DS), 0, CHUNK_ST);
+      const i1 = clamp(Math.floor((tun[1] - chunk.s0) / DS), 0, CHUNK_ST - 1);
+      if (i1 - i0 > 8) tunRange = [i0, i1];
+    }
+    if (tunRange) {
+      const WH = 14;
+      const halfW = (c, i) => c.width[i] / 2 + 3;
+      const wall = (side) => (c, i) => {
+        const p = c.pos[i], r = c.right[i], u = c.up[i], w = halfW(c, i);
+        return [
+          p.clone().addScaledVector(r, side * w).addScaledVector(u, -1),
+          p.clone().addScaledVector(r, side * w).addScaledVector(u, WH),
+        ];
+      };
+      const ceil = (side) => (c, i) => {
+        const p = c.pos[i], r = c.right[i], u = c.up[i], w = halfW(c, i);
+        return [
+          p.clone().addScaledVector(r, side * w).addScaledVector(u, WH),
+          p.clone().addScaledVector(u, WH + 2),
+        ];
+      };
+      const strip = (side) => (c, i) => {
+        const p = c.pos[i], r = c.right[i], u = c.up[i], w = halfW(c, i) - 0.25;
+        return [
+          p.clone().addScaledVector(r, side * w).addScaledVector(u, 6.0),
+          p.clone().addScaledVector(r, side * w).addScaledVector(u, 5.1),
+        ];
+      };
+      const cstrip = (c, i) => {
+        const p = c.pos[i], r = c.right[i], u = c.up[i];
+        return [
+          p.clone().addScaledVector(u, WH + 2).addScaledVector(r, -1.5),
+          p.clone().addScaledVector(u, WH + 2).addScaledVector(r, 1.5),
+        ];
+      };
+      const uvFn = (c, i) => [sAt(i), 0, sAt(i), 1];
+      for (const f of [wall(-1), wall(1), ceil(-1), ceil(1)]) {
+        add(new THREE.Mesh(keepGeo(this._ribbon(chunk, [tunRange], f, uvFn)), this.tunnelMat));
+      }
+      for (const f of [strip(-1), strip(1), cstrip]) {
+        add(new THREE.Mesh(keepGeo(this._ribbon(chunk, [tunRange], f, uvFn)), this.phosMat));
+      }
+      // portal caps sealing the arch ring at both mouths
+      for (const i of [tunRange[0], tunRange[1]]) {
+        add(new THREE.Mesh(keepGeo(this._tunnelCap(chunk, i)), this.tunnelMat));
+      }
+    }
 
     // ---- surface + walls over solid ranges
     const solidRanges = this._solidRanges(chunk);
@@ -676,8 +781,11 @@ export class ChunkFactory {
         });
       };
       const mid = CHUNK_ST >> 1;
-      spawn(chunk.pos[mid].clone().add(new THREE.Vector3(0, 26 + rnd() * 18, 0)),
-        16 + rnd() * 12);
+      // no projection over the ribbon inside a bore — the shell would eat it
+      if (!tunRange) {
+        spawn(chunk.pos[mid].clone().add(new THREE.Vector3(0, 26 + rnd() * 18, 0)),
+          16 + rnd() * 12);
+      }
       if (rnd() < 0.5) {
         const i = Math.floor(rnd() * CHUNK_ST);
         const off = 120 + rnd() * 260;
@@ -880,6 +988,7 @@ export class ChunkFactory {
     const mats = [];   // {x, yC, z, w, h, d}
     const density = track.districtCfgAt((chunk.s0 + chunk.s1) / 2).density
       * (HASH_LOW ? 0.6 : 1);
+    const plaza = plazaAt((chunk.s0 + chunk.s1) / 2);
 
     // corridor polyline (with heights) for wall placement reach
     const pts = [];
@@ -914,8 +1023,9 @@ export class ChunkFactory {
           const jx = x + (rnd() - 0.5) * 44;
           const jz = z + (rnd() - 0.5) * 44;
           const c = track.clearance(jx, jz);
-          // pockets thin the coarse mass into gaps or pack it into canyon
-          if (rnd() > density * lerp(0.35, 1.1, cityPocket(c.s))) continue;
+          // pockets thin the coarse mass into gaps or pack it into canyon;
+          // plaza pockets open the block out almost entirely
+          if (rnd() > density * lerp(0.35, 1.1, cityPocket(c.s)) * (plaza ? 0.35 : 1)) continue;
           const r = rnd();
           const h = 40 + r * r * 330 + (r > 0.94 ? 240 : 0);
           const w = 22 + rnd() * 32;
@@ -939,7 +1049,7 @@ export class ChunkFactory {
           const c = track.clearance(jx, jz);
           if (c.d > 300) continue;
           // plazas where the city opens, solid block faces in the canyons
-          if (rnd() < lerp(0.62, 0.10, cityPocket(c.s))) continue;
+          if (rnd() < Math.min(0.95, lerp(0.62, 0.10, cityPocket(c.s)) + (plaza ? 0.3 : 0))) continue;
           const w = 20 + rnd() * 22;
           const dp = 20 + rnd() * 22;
           if (c.d - Math.hypot(w, dp) / 2 < c.w / 2 + 6) continue;
@@ -960,7 +1070,7 @@ export class ChunkFactory {
           const jx = x + (rnd() - 0.5) * 20;
           const jz = z + (rnd() - 0.5) * 20;
           const c = track.clearance(jx, jz);
-          if (rnd() < lerp(0.72, 0.25, cityPocket(c.s))) continue;
+          if (rnd() < Math.min(0.95, lerp(0.72, 0.25, cityPocket(c.s)) + (plaza ? 0.3 : 0))) continue;
           const h = 8 + rnd() * rnd() * 40;
           const w = 24 + rnd() * 30;
           const dp = 24 + rnd() * 30;
@@ -977,7 +1087,7 @@ export class ChunkFactory {
     // elevated over open plazas
     for (let i = 0; i < CHUNK_ST; i += 20) {
       for (const side of [1, -1]) {
-        if (rnd() < lerp(0.78, 0.16, cityPocket(chunk.s0 + i * DS))) continue;
+        if (rnd() < Math.min(0.95, lerp(0.78, 0.16, cityPocket(chunk.s0 + i * DS)) + (plaza ? 0.35 : 0))) continue;
         const w = 24 + rnd() * 22;
         const fp = 22 + rnd() * 26;
         const rx = Math.abs(chunk.right[i].x), rz = Math.abs(chunk.right[i].z);
@@ -995,7 +1105,7 @@ export class ChunkFactory {
     for (let t = 0; t < 3; t++) {
       const i = Math.floor(rnd() * CHUNK_ST);
       for (const side of [1, -1]) {
-        if (rnd() < lerp(0.62, 0.10, cityPocket(chunk.s0 + i * DS))) continue;
+        if (rnd() < Math.min(0.9, lerp(0.62, 0.10, cityPocket(chunk.s0 + i * DS)) + (plaza ? 0.3 : 0))) continue;
         const fp = 26 + rnd() * 28;
         const rx = Math.abs(chunk.right[i].x), rz = Math.abs(chunk.right[i].z);
         const d = chunk.width[i] / 2 + 12 + (rx + rz) * fp / 2 + rnd() * 8;

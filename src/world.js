@@ -777,6 +777,34 @@ export function adStyleInfo(x, y, z) {
   return mix3([1.0, 0.5, 0.12], [0.15, 0.75, 0.65], ((s * 3) % 1) >= 0.5 ? 1 : 0);
 }
 
+// Tunnel bore shell: near-black concrete with form-tie seams every 24 m.
+export const tunnelFrag = `
+  varying vec2 vUv; varying vec3 vWorld;
+  ${FOG_GLSL}
+  void main() {
+    vec3 col = vec3(0.016, 0.020, 0.028);
+    col += vec3(0.010, 0.014, 0.020) * smoothstep(1.0, 0.0, vUv.y);
+    float seam = smoothstep(0.02, 0.0, abs(fract(vUv.x / 24.0) - 0.5) - 0.48);
+    col += vec3(0.02) * seam;
+    col = applyFog(col, vWorld);
+    gl_FragColor = vec4(col, 1.0);
+  }`;
+
+// Phosphor tube strips: green-cyan glow with a slow pulse travelling along
+// the bore and a mains flicker on top.
+export const phosFrag = `
+  uniform float uTime;
+  varying vec2 vUv; varying vec3 vWorld;
+  ${FOG_GLSL}
+  void main() {
+    float fd = length(vWorld - cameraPosition);
+    float tr = exp(-pow(fd * uFogDensity * 1.2, 2.0));
+    float pulse = 0.65 + 0.35 * sin(vUv.x * 0.045 - uTime * 2.6);
+    float flick = 0.9 + 0.1 * sin(uTime * 31.0 + vUv.x * 0.7);
+    vec3 col = vec3(0.30, 1.0, 0.62) * pulse * flick;
+    gl_FragColor = vec4(col * tr * 0.85, 1.0);
+  }`;
+
 // ---- holograms: additive 3D projections. Solid low-poly forms (faceted
 // globe, knot, ring) with a fresnel rim, world-space scanlines, hover jitter
 // and a per-instance spin — true volume, readable from every angle.

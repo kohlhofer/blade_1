@@ -12,7 +12,7 @@
 // building a later-generated stretch of track would cut through.
 import * as THREE from 'three';
 import { clamp, lerp, smoothstep, mulberry32 } from './util.js';
-import { DS, CHUNK_LEN, CHUNK_ST } from './stream.js';
+import { DS, CHUNK_LEN, CHUNK_ST, tunnelAt } from './stream.js';
 import {
   trackVert, surfVert, trackFrag, wallFrag, padFrag,
   cityVert, cityFrag, adVert, adFrag, holoVert, holoFrag,
@@ -31,17 +31,8 @@ const DECK_M = 2.4;           // deck margin outside the rails: the inset verge
 const SKIRT_H = 3.4;          // fascia depth under the deck edge
 const BCELL = 96;              // building threat-hash cell (m)
 const fr01 = (v) => v - Math.floor(v);
-// Tunnel bores: occasional phosphor-lit tubes through the city — about one
-// cell in five carries a 900-2400 m bore.
-const TUN_CELL = 2400;
-function tunnelAt(s) {
-  const cell = Math.floor(s / TUN_CELL);
-  if (fr01(cell * 7.31 + 0.17) > 0.22) return null;
-  const s0 = cell * TUN_CELL + 500;
-  return [s0, s0 + 900 + fr01(cell * 3.77 + 2.3) * 1500];
-}
 // Plaza pockets: rarer and deeper openings — whole blocks of the city quiet
-// down on top of the density pockets.
+// down on top of the density pockets. (Tunnel bores live in stream.js.)
 function plazaAt(s) {
   return fr01(Math.floor(s / 1600) * 5.13 + 9.1) < 0.16;
 }
@@ -250,27 +241,25 @@ export class ChunkFactory {
     return g;
   }
 
-  // Seal the bore's arch ring at a tunnel mouth: walls + ceiling polygon,
-  // deck left open so the ship enters and leaves through it.
-  _tunnelCap(chunk, i) {
-    const p = chunk.pos[i], r = chunk.right[i], u = chunk.up[i];
+  // Portal mass at a bore mouth: piers, lintel and sill of dark concrete
+  // framing the open cross-section, so the tunnel reads as cut through a
+  // building slab instead of a free-standing tube with a black cap.
+  _portal(chunk, i, add) {
+    const p = chunk.pos[i], r = chunk.right[i], u = chunk.up[i], q = chunk.quat[i];
     const w = chunk.width[i] / 2 + 3;
-    const WH = 14;
-    const pts = [
-      p.clone().addScaledVector(r, -w).addScaledVector(u, -1),
-      p.clone().addScaledVector(r, -w).addScaledVector(u, WH),
-      p.clone().addScaledVector(u, WH + 2),
-      p.clone().addScaledVector(r, w).addScaledVector(u, WH),
-      p.clone().addScaledVector(r, w).addScaledVector(u, -1),
-    ];
-    const pos = [];
-    for (const q of pts) pos.push(q.x, q.y, q.z);
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    g.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 0, 1, 0.5, 1, 1, 1, 1, 0], 2));
-    g.setIndex([0, 1, 2, 0, 2, 3, 0, 3, 4]);
-    g.computeVertexNormals();
-    return g;
+    const m = new THREE.Matrix4();
+    const put = (lat, up, sx, sy, sz) => {
+      const mesh = new THREE.Mesh(this.boxGeo, this.tunnelMat);
+      const pos = p.clone().addScaledVector(r, lat).addScaledVector(u, up);
+      m.compose(pos, q, new THREE.Vector3(sx, sy, sz));
+      mesh.matrixAutoUpdate = false;
+      mesh.matrix.copy(m);
+      add(mesh);
+    };
+    put(-(w + 4), 6, 8, 26, 7);          // piers
+    put(w + 4, 6, 8, 26, 7);
+    put(0, 19, w * 2 + 16, 6, 7);        // lintel
+    put(0, -7, w * 2 + 16, 6, 7);        // sill
   }
 
   _solidRanges(chunk) {
@@ -338,7 +327,7 @@ export class ChunkFactory {
       const wall = (side) => (c, i) => {
         const p = c.pos[i], r = c.right[i], u = c.up[i], w = halfW(c, i);
         return [
-          p.clone().addScaledVector(r, side * w).addScaledVector(u, -1),
+          p.clone().addScaledVector(r, side * w).addScaledVector(u, -4),
           p.clone().addScaledVector(r, side * w).addScaledVector(u, WH),
         ];
       };
@@ -363,17 +352,25 @@ export class ChunkFactory {
           p.clone().addScaledVector(u, WH + 2).addScaledVector(r, 1.5),
         ];
       };
+      // bore floor: a jump gap inside the bore must show the bore bed, not
+      // the street underneath
+      const floor = (c, i) => {
+        const p = c.pos[i], r = c.right[i], u = c.up[i], w = halfW(c, i);
+        return [
+          p.clone().addScaledVector(r, -w).addScaledVector(u, -4),
+          p.clone().addScaledVector(r, w).addScaledVector(u, -4),
+        ];
+      };
       const uvFn = (c, i) => [sAt(i), 0, sAt(i), 1];
-      for (const f of [wall(-1), wall(1), ceil(-1), ceil(1)]) {
+      for (const f of [wall(-1), wall(1), ceil(-1), ceil(1), floor]) {
         add(new THREE.Mesh(keepGeo(this._ribbon(chunk, [tunRange], f, uvFn)), this.tunnelMat));
       }
       for (const f of [strip(-1), strip(1), cstrip]) {
         add(new THREE.Mesh(keepGeo(this._ribbon(chunk, [tunRange], f, uvFn)), this.phosMat));
       }
-      // portal caps sealing the arch ring at both mouths
-      for (const i of [tunRange[0], tunRange[1]]) {
-        add(new THREE.Mesh(keepGeo(this._tunnelCap(chunk, i)), this.tunnelMat));
-      }
+      // portal masses at both mouths: the bore reads as emerging from a
+      // building slab, with the cross-section left open to enter
+      for (const i of [tunRange[0], tunRange[1]]) this._portal(chunk, i, add);
     }
 
     // ---- surface + walls over solid ranges

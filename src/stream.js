@@ -29,6 +29,30 @@ export const DS = 1.25;                        // sample spacing (m), matches tr
 export const CHUNK_LEN = 480;                  // visual chunk length (m)
 export const CHUNK_ST = Math.round(CHUNK_LEN / DS); // stations per chunk (384)
 
+// Tunnel bores live on the centreline's s, so the track generator knows them
+// too: jump gaps must never straddle a bore mouth.
+const fr01 = (v) => v - Math.floor(v);
+export const TUN_CELL = 2400;
+export function tunnelZoneAt(cell) {
+  if (fr01(cell * 7.31 + 0.17) > 0.22) return null;
+  const s0 = cell * TUN_CELL + 500;
+  return [s0, s0 + 900 + fr01(cell * 3.77 + 2.3) * 1500];
+}
+export function tunnelAt(s) {
+  return tunnelZoneAt(Math.floor(s / TUN_CELL));
+}
+function gapTouchesTunnel(a, b) {
+  for (let cell = Math.floor(a / TUN_CELL); cell <= Math.floor(b / TUN_CELL); cell++) {
+    const z = tunnelZoneAt(cell);
+    if (!z) continue;
+    // only mouth-straddling gaps are broken: half the cut inside the shell,
+    // half over open city. A gap fully inside the bore is fine — the bore
+    // floor catches the fall.
+    if ((a < z[0] && b > z[0]) || (a < z[1] && b > z[1])) return true;
+  }
+  return false;
+}
+
 export const GEN_AHEAD = 3200;                 // metres of track generated ahead of the ship
 const GEN_CTX = 200;          // extra metres generated past the ensure target
 const FIN_B_ST = 160;         // stations: bank/warn finalisation margin (200 m)
@@ -531,6 +555,9 @@ export class StreamTrack {
         const sTip = (bestSlot + this.n0) * DS;   // absolute metres
         const gapLen = 58 + r() * 26;
         const sLand = sTip + gapLen;
+        // a gap straddling a bore mouth reads broken: half the cut inside the
+        // shell, half over open city — keep jumps clear of the bores
+        if (gapTouchesTunnel(sTip - 40, sLand + 40)) return;
         // keep pads clear of the flight path
         this.pads = this.pads.filter((p) => p.s1 < sTip - 60 || p.s0 > sLand + 60);
         const g0 = Math.ceil((sTip + 6) / DS) - this.n0;

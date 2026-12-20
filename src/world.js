@@ -784,6 +784,8 @@ export const HOLO_GEOS = [
   new THREE.IcosahedronGeometry(1, 0),
   new THREE.TorusKnotGeometry(0.72, 0.2, 96, 10, 2, 3),
   new THREE.TorusGeometry(0.8, 0.2, 8, 28),
+  new THREE.BoxGeometry(1.3, 1.3, 1.3),
+  new THREE.CylinderGeometry(0.65, 0.65, 1.8, 8, 1, true),
 ];
 
 export const holoVert = `
@@ -803,14 +805,22 @@ export const holoVert = `
     float A = smoothstep(1100.0, 300.0, fd);
     float win = A * (1.0 - A) * 4.0;
     float st = floor(uTime * 12.0 + s * 9.0);
-    float ang = uTime * (0.25 + s * 0.5) + s * 6.283;
+    // per-form spin: axis, direction and speed all seeded, so cubes tumble
+    // sideways and tubes roll on tilted axes instead of every form spinning
+    // like a globe
+    float ax = fract(s * 4.17);
+    vec3 axis = ax < 0.34 ? vec3(0.0, 1.0, 0.0)
+      : ax < 0.67 ? vec3(1.0, 0.0, 0.0)
+      : vec3(0.4, 0.85, 0.35);
+    float dir = fract(s * 2.9) < 0.5 ? 1.0 : -1.0;
+    float ang = uTime * (0.25 + fract(s * 5.3) * 0.5) * dir + s * 6.283;
     ang += (h11(st + s * 3.1) - 0.5) * win * 1.6;
     float ca = cos(ang), sa = sin(ang);
-    mat2 rot = mat2(ca, -sa, sa, ca);
     vec3 p = position;
     vec3 n = normal;
-    p.xz = rot * p.xz;
-    n.xz = rot * n.xz;
+    // Rodrigues rotation about the seeded axis
+    p = p * ca + cross(axis, p) * sa + axis * dot(axis, p) * (1.0 - ca);
+    n = n * ca + cross(axis, n) * sa + axis * dot(axis, n) * (1.0 - ca);
     p *= 1.0 + (h11(st * 1.7 + s * 7.7) - 0.5) * win * 0.45;
     float band = floor(p.y * 0.9);
     p.x += (h11(band + st) - 0.5) * win * 3.0;

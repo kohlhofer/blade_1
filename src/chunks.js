@@ -847,6 +847,34 @@ export class ChunkFactory {
     return grp;
   }
 
+  // NYC 1916-zoning setback stacks: towers that recede as they climb — a
+  // stack of shrinking boxes instead of one slab. Each step is its own AABB
+  // entry, so threat kills, signage and light pools work per step.
+  _stack(out, x, z, w, d, h, rnd) {
+    const segs = h > 260 ? 3 : h > 110 ? 2 : 1;
+    const fr = [];
+    let acc = 0;
+    for (let i = 0; i < segs; i++) {
+      const f = i === 0 ? 0.5 + rnd() * 0.2 : 0.25 + rnd() * 0.2;
+      fr.push(f);
+      acc += f;
+    }
+    let cw = w, cd = d, y0 = GRID_Y;
+    for (let i = 0; i < segs; i++) {
+      const segH = (h * fr[i]) / acc;
+      out.push({ x, yC: y0 + segH / 2, z, w: cw, h: segH, d: cd });
+      y0 += segH;
+      const shrink = 0.7 + rnd() * 0.18;
+      cw *= shrink;
+      cd *= shrink;
+    }
+    // occasional slim penthouse crown above the last setback
+    if (segs > 1 && rnd() < 0.55) {
+      const ch = h * 0.1;
+      out.push({ x, yC: y0 + ch / 2, z, w: cw * 0.62, h: ch, d: cd * 0.62 });
+    }
+  }
+
   // ---------------------------------------------------------------- city tiers
   _city(chunk, track, rnd) {
     const mats = [];   // {x, yC, z, w, h, d}
@@ -895,7 +923,8 @@ export class ChunkFactory {
           const topY = GRID_Y + h;
           const faceGap = c.d - Math.hypot(w, dp) / 2;
           if (topY > c.ty - 22 && (faceGap < c.w / 2 + 6 || topY > c.ty + 140)) continue;
-          mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
+          if (h > 90) this._stack(mats, jx, jz, w, dp, h, rnd);
+          else mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
         }
       }
     }
@@ -917,7 +946,8 @@ export class ChunkFactory {
           const h = rnd() < 0.25
             ? 8 + rnd() * rnd() * 30
             : Math.max(14, c.ty - GRID_Y + 28 + rnd() * rnd() * 110);
-          mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
+          if (h > 90) this._stack(mats, jx, jz, w, dp, h, rnd);
+          else mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
         }
       }
     }
@@ -994,7 +1024,7 @@ export class ChunkFactory {
         if (c.d < 170) continue;
         const h = 420 + rnd() * 480;
         const w = 30 + rnd() * 26;
-        mats.push({ x: px, yC: GRID_Y + h / 2, z: pz, w, h, d: w * (0.7 + rnd() * 0.6) });
+        this._stack(mats, px, pz, w, w * (0.7 + rnd() * 0.6), h, rnd);
       }
     }
 

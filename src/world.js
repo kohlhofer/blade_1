@@ -790,17 +790,31 @@ export const holoVert = `
   uniform float uTime;
   uniform float uSeed;
   varying vec3 vN; varying vec3 vW;
+  float h11(float x) { return fract(sin(x * 127.1) * 43758.5453); }
   void main() {
     // uSeed is computed once in JS (holoStyle) and fed to the form, its halo
     // and the street spill: the three can never disagree about hue
     float s = uSeed;
+    // glitch envelope: 0 settled, 1 while the distance curve is still moving.
+    // In that window the form stutters into (or out of) place instead of
+    // fading: rotation kicks, scale pops and height bands shear sideways.
+    vec4 wp0 = modelMatrix * vec4(position, 1.0);
+    float fd = length(wp0.xyz - cameraPosition);
+    float A = smoothstep(1100.0, 300.0, fd);
+    float win = A * (1.0 - A) * 4.0;
+    float st = floor(uTime * 12.0 + s * 9.0);
     float ang = uTime * (0.25 + s * 0.5) + s * 6.283;
+    ang += (h11(st + s * 3.1) - 0.5) * win * 1.6;
     float ca = cos(ang), sa = sin(ang);
     mat2 rot = mat2(ca, -sa, sa, ca);
     vec3 p = position;
     vec3 n = normal;
     p.xz = rot * p.xz;
     n.xz = rot * n.xz;
+    p *= 1.0 + (h11(st * 1.7 + s * 7.7) - 0.5) * win * 0.45;
+    float band = floor(p.y * 0.9);
+    p.x += (h11(band + st) - 0.5) * win * 3.0;
+    p.z += (h11(band * 1.3 + st + 4.0) - 0.5) * win * 3.0;
     // hover jitter: vertices shear sideways in slow bands and the whole form
     // bobs, like a beam that never quite locks
     p.x += sin(p.y * 5.0 + uTime * 2.6 + s * 9.0) * 0.035;
@@ -829,10 +843,17 @@ export const holoFrag = `
     // a dropout band climbs the form every few seconds
     float drop = 1.0 - 0.55 * smoothstep(0.06, 0.0, abs(fract(vW.y * 0.05 + t * 0.11 + s) - 0.5) - 0.02);
     float a = (0.14 + fres * 1.55) * scan * flick * drop;
-    a *= smoothstep(1100.0, 300.0, length(vW - cameraPosition));
+    float fd = length(vW - cameraPosition);
+    float A = smoothstep(1100.0, 300.0, fd);
+    float win = A * (1.0 - A) * 4.0;
+    a *= A;
+    // while in transit the projection blinks on in bursts instead of fading
+    float st = floor(t * 12.0 + s * 9.0);
+    float lit = step(1.0 - 0.25 * win, hash21(vec2(st, s * 5.0)));
+    a *= mix(1.0, lit, step(0.15, win));
     // dissolve up close: flying through a projection should read as a
     // pass-through, not a flood of the lens
-    a *= smoothstep(10.0, 40.0, length(vW - cameraPosition));
+    a *= smoothstep(10.0, 40.0, fd);
     // electrical failure: once every cycle seconds the projection stutters
     // dark with a few short blinks before relighting
     float cyc = 18.0 + fract(s * 7.31) * 26.0;
@@ -864,14 +885,22 @@ export function makeHoloGlowMat() {
   return new THREE.ShaderMaterial({
     vertexShader: `
       varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
+      uniform float uTime;
       uniform float uSeed;
+      float hash21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
       void main() {
         vec4 ctr = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
         vec3 t = ctr.xyz;
         vCol = mix(vec3(0.25, 0.85, 0.80), vec3(0.95, 0.35, 0.30), step(0.5, fract(uSeed * 6.0)));
         vUv = uv;
+        // the bloom pops in size with the form while both are in transit
+        float fd = length(t - cameraPosition);
+        float A = smoothstep(1100.0, 300.0, fd);
+        float win = A * (1.0 - A) * 4.0;
+        float st = floor(uTime * 12.0 + uSeed * 9.0);
+        float j2 = hash21(vec2(st * 1.7, uSeed * 7.0));
+        float sc = length(mat3(modelMatrix)[0]) * (1.0 + (j2 - 0.5) * win * 0.4);
         // billboard the unit quad toward the camera, scaled by the mesh scale
-        float sc = length(mat3(modelMatrix)[0]);
         vec3 camR = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
         vec3 camU = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
         vec3 wp = t + (camR * position.x + camU * position.y) * sc;
@@ -882,15 +911,23 @@ export function makeHoloGlowMat() {
       uniform float uTime;
       uniform float uSeed;
       varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
+      float hash21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
       void main() {
-        float r = length(vUv - 0.5) * 2.0;
+        float fd = length(vW - cameraPosition);
+        float A = smoothstep(1100.0, 300.0, fd);
+        float win = A * (1.0 - A) * 4.0;
+        float st = floor(uTime * 12.0 + uSeed * 9.0);
+        float j1 = hash21(vec2(st, uSeed * 5.0));
+        float j2 = hash21(vec2(st * 1.7, uSeed * 7.0));
+        // the bloom jumps and pops with the form while in transit
+        vec2 c = vUv - 0.5 + (vec2(j1, j2) - 0.5) * win * 0.3;
+        float r = length(c) * 2.0 * (1.0 + (j2 - 0.5) * win * 0.6);
         float g = exp(-r * r * 4.0);
         float fl = 0.85 + 0.15 * sin(uTime * 5.0 + vW.x * 0.4 + vW.y * 0.3);
-        float fd = length(vW - cameraPosition);
-        // the same distance curve the form fades on, so halo and projection
-        // arrive together instead of the bloom trailing the form
-        float a = g * fl * 0.55 * smoothstep(1100.0, 300.0, fd)
-          * smoothstep(20.0, 90.0, fd);
+        // same blink clock as the form: both stutter in together
+        float lit = step(1.0 - 0.25 * win, j1);
+        float blink = mix(1.0, lit, step(0.15, win));
+        float a = g * fl * 0.55 * A * blink * smoothstep(20.0, 90.0, fd);
         // dies with the form it wraps: same failure envelope
         float cyc = 18.0 + fract(uSeed * 7.31) * 26.0;
         float ts = mod(uTime + fract(uSeed * 3.7) * cyc, cyc);

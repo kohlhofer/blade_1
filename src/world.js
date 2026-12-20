@@ -881,22 +881,23 @@ export function makeHoloGlowMat() {
     fragmentShader: `
       uniform float uTime;
       uniform float uSeed;
-      uniform float uFogDensity;
       varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
       void main() {
         float r = length(vUv - 0.5) * 2.0;
         float g = exp(-r * r * 4.0);
         float fl = 0.85 + 0.15 * sin(uTime * 5.0 + vW.x * 0.4 + vW.y * 0.3);
         float fd = length(vW - cameraPosition);
-        float tr = exp(-pow(fd * uFogDensity, 2.0));
-        float a = g * fl * tr * 0.55 * smoothstep(20.0, 90.0, fd);
+        // the same distance curve the form fades on, so halo and projection
+        // arrive together instead of the bloom trailing the form
+        float a = g * fl * 0.55 * smoothstep(1100.0, 300.0, fd)
+          * smoothstep(20.0, 90.0, fd);
         // dies with the form it wraps: same failure envelope
         float cyc = 18.0 + fract(uSeed * 7.31) * 26.0;
         float ts = mod(uTime + fract(uSeed * 3.7) * cyc, cyc);
         if (ts < 0.9) a *= mix(0.06, 1.0, step(0.5, fract(ts * 6.0)));
         gl_FragColor = vec4(vCol * a, 1.0);
       }`,
-    uniforms: { uTime: { value: 0 }, uSeed: { value: 0 }, uFogDensity: { value: FOG_DENSITY * 0.9 } },
+    uniforms: { uTime: { value: 0 }, uSeed: { value: 0 } },
     transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
     side: THREE.DoubleSide, fog: false,
   });

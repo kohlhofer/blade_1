@@ -27,6 +27,8 @@ what the gap is made of.
 
 ## Run
 
+Play it: <https://kohlhofer.github.io/blade_1/> — or run it locally:
+
 ```sh
 npm install
 npm run dev        # vite dev server

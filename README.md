@@ -27,7 +27,7 @@ what the gap is made of.
 
 ## Run
 
-Play it: <https://kohlhofer.github.io/blade_1/> — or run it locally:
+Play it: <https://kohlhofer.com/blade_1/> — or run it locally:
 
 ```sh
 npm install

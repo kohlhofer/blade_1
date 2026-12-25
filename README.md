@@ -1,12 +1,29 @@
 # AURORA SPIRE — Endless Drive
 
-Open the page and it flies forever: one anti-grav ship on autopilot threading an
-**endlessly generated track through an endless city**. No menus, no laps, no
-rivals — a screensaver with a racing-game heart. The city, the route and the
-districts are generated as you go; the ship never stops, never falls off
-(it respawns itself), and the camera occasionally cuts to a trackside flyby.
+![AURORA SPIRE: an anti-grav ship threading a neon corridor between procedural towers](docs/screenshot.png)
 
-Runs entirely in the browser (Three.js + vanilla JS, Vite dev server).
+Every line of this game was written by a local 35B-parameter model on a Mac
+Studio. No frontier API, no cloud round-trip: the track generator, the city,
+the shaders, the autopilot and the synthesized soundtrack came out of one
+model running on one machine. Alex steers; the model types.
+
+It flies forever: one anti-grav ship on autopilot, threading an endlessly
+generated track through an endlessly generated city. No menus, no laps, no
+rivals — a screensaver with a racing-game heart. The city, the route and the
+districts are generated as you go; the ship never stops, never falls off (it
+respawns itself), and the camera occasionally cuts to a trackside flyby.
+
+The sister build is [BLADE — Tears in Rain](https://github.com/kohlhofer/blade):
+the same premise flown through a rain-soaked city, built end-to-end by a
+frontier model. Two models, one idea, both public. Compare them and decide
+what the gap is made of.
+
+## The Build
+
+- Stack: Three.js, vanilla ES modules, Vite. Audio fully synthesized with
+  WebAudio. No textures, no asset files, no network calls at runtime.
+- Model: a local 35B-parameter model served by oMLX/MLX on a Mac Studio.
+- Licence: MIT.
 
 ## Run
 
@@ -64,10 +81,11 @@ stretch of track would cut through, so late geometry stays clean.
 
 ## Autopilot
 
-The AI (`src/ai.js`) drives it: pure pursuit on a gentle organic weave of
-the centreline, aiming for boost-pad lanes, with the streaming speed profile as
-its throttle/brake target. Occasional organic mistakes keep it human; falls
-self-respawn. Ship physics, banking, walls and jumps live in (`src/ship.js`).
+The AI (`src/ai.js`) drives it: pure pursuit on a curvature-driven racing line
+(outside entry, inside apex), aiming for boost-pad lanes, with the streaming
+speed profile as its throttle/brake target. Occasional organic mistakes keep it
+human; falls self-respawn. Ship physics, banking, walls and jumps live in
+(`src/ship.js`).
 
 ## How it works (the interesting bits)
 
@@ -87,10 +105,12 @@ self-respawn. Ship physics, banking, walls and jumps live in (`src/ship.js`).
   in drive mode a periodic trackside **flyby** cuts to a frozen ribbon anchor
   and lets the ship stream past the lens.
 - **Rendering** (`src/world.js`, `src/chunks.js`): custom shaders for the
-  track/walls/pads/sky/grid/smog, instanced procedural metropolis with window
-  grids and neon crowns, clearance-checked against the ribbon; ground grid and
-  smog decks ride under the camera (world-space patterns, so nothing slides);
-  stars parented to the sky dome.
+  track/walls/pads/sky/grid/smog, instanced procedural metropolis with
+  shader-relief facades, setback stacks and neon crowns, clearance-checked
+  against both the ribbon and tunnel bores; building-like tunnel portals are
+  instanced around open mouths. Ground grid and smog decks ride under the
+  camera (world-space patterns, so nothing slides); stars parented to the sky
+  dome.
 - **Audio** (`src/audio.js`): fully synthesized — engine harmonics, wind, SFX
   and a 132 bpm synthwave loop whose lowpass opens with speed.
 
@@ -100,3 +120,5 @@ self-respawn. Ship physics, banking, walls and jumps live in (`src/ship.js`).
 - `window.__drive` — live handle (track/world/factory/player); `ff(secs)`,
   `flyby()`, `pause(bool)` pose helpers for screenshots
 - `node scripts/sim-drive.mjs 10 12345` — headless autopilot health run
+
+MIT. Fly it forever.

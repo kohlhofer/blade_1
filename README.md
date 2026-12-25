@@ -13,7 +13,7 @@ rivals — a screensaver with a racing-game heart. The city, the route and the
 districts are generated as you go; the ship never stops, never falls off (it
 respawns itself), and the camera occasionally cuts to a trackside flyby.
 
-The sister build is [BLADE — Tears in Rain](https://github.com/kohlhofer/blade):
+The sister build is [Above the Rain](https://github.com/kohlhofer/blade):
 the same premise flown through a rain-soaked city, built end-to-end by a
 frontier model. Two models, one idea, both public. Compare them and decide
 what the gap is made of.

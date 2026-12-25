@@ -36,6 +36,7 @@ const player = new Ship(track, SHIP_CLASSES[0], { name: 'YOU', color: 0x00eaff, 
 player.cssColor = '#00eaff';
 player.aiSkill = 0.955;
 world.addShipMesh(player);
+const ships = [player];
 const ai = new AIController(track, 7);
 
 const audio = new AudioSys();
@@ -50,8 +51,10 @@ function manageChunks() {
   const s = player.s;
   track.ensure(s + GEN_AHEAD);
   track.trim(s);
-  factory.threaten(track, lastFront, track.nGen);
-  lastFront = track.nGen;
+  if (track.nGen !== lastFront) {
+    factory.threaten(track, lastFront, track.nGen);
+    lastFront = track.nGen;
+  }
 
   const kFront = Math.floor((s + ATTACH_AHEAD) / CHUNK_LEN);
   const kMin = Math.max(0, Math.floor((s - DETACH_BEHIND) / CHUNK_LEN));
@@ -61,7 +64,9 @@ function manageChunks() {
     if (!slice) continue;
     if (factory.attach(world.scene, track, slice)) attached.add(k);
   }
-  for (const k of [...attached]) {
+  // Deleting the current Set entry is safe during iteration and avoids
+  // allocating a snapshot array on every frame.
+  for (const k of attached) {
     if ((k + 1) * CHUNK_LEN < s - DETACH_BEHIND) {
       factory.detach(world.scene, k);
       attached.delete(k);
@@ -75,6 +80,7 @@ manageChunks();
 // ---------------------------------------------------------------- events
 let scrapeCd = 0;
 let driftCd = 0;
+const events = [];
 function handleEvents(events) {
   for (const ev of events) {
     switch (ev.type) {
@@ -154,7 +160,7 @@ function step(dt) {
   manageChunks();
   scrapeCd -= dt; driftCd -= dt;
   const ctrl = ai.update(player, dt);
-  const events = [];
+  events.length = 0;
   player.update(dt, ctrl, events);
   handleEvents(events);
 
@@ -176,7 +182,7 @@ function step(dt) {
 
   updateCameraMode(dt);
   updateDistrict();
-  world.update(dt, [player], player, camMode);
+  world.update(dt, ships, player, camMode);
 }
 
 // ---------------------------------------------------------------- frame loop
@@ -245,7 +251,7 @@ if (ffM) {
   // deterministic fast-forward for headless screenshots
   const secs = parseFloat(ffM[1]);
   for (let t = 0; t < secs; t += 1 / 60) step(1 / 60);
-  for (let i = 0; i < 90; i++) world.update(1 / 60, [player], player, camMode);
+  for (let i = 0; i < 90; i++) world.update(1 / 60, ships, player, camMode);
 }
 updateDistrict();
 requestAnimationFrame(frame);

@@ -81,8 +81,6 @@ export class Ship {
   update(dt, ctrl, events) {
     const tr = this.track;
 
-    const fp = tr.frameAt(this.s, this._fp || (this._fp = {}));
-
     if (this.falling) {
       this.fallT -= dt;
       this.s += this.vf * dt * 0.5;
@@ -299,7 +297,7 @@ export class Ship {
     }
     this._wasG = this.grounded;
     // remember world-vertical velocity for the next transition
-    this._lastWorldVy = fp.tan.y * this.vf + fp.up.y * this.vy;
+    this._lastWorldVy = fr.tan.y * this.vf + fr.up.y * this.vy;
 
     // --- brake light + grip penalty decay ---
     this.brakeGlow += ((ctrl.brake > 0.1 ? 1 : 0) - this.brakeGlow) * clamp(dt * 14, 0, 1);

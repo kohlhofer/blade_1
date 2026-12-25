@@ -12,14 +12,14 @@
 // building a later-generated stretch of track would cut through.
 import * as THREE from 'three';
 import { clamp, lerp, smoothstep, mulberry32 } from './util.js';
-import { DS, CHUNK_LEN, CHUNK_ST, tunnelAt } from './stream.js';
+import { DS, CHUNK_LEN, CHUNK_ST, tunnelZoneInRange } from './stream.js';
 import {
   trackVert, surfVert, trackFrag, wallFrag, padFrag,
   cityVert, cityFrag, adVert, adFrag, holoVert, holoFrag,
   fogColorUniform, FOG_DENSITY, GRID_Y, bannerTexture,
   makeLightUniforms, LIGHT_SLOTS, STRIP_SLOTS, radialTexture, makeConeGlowMat,
   makeShaftMat, skirtFrag, makeAdGlowMat, adStyleInfo, HOLO_GEOS,
-  makeHoloGlowMat, holoStyle, tunnelFrag, phosFrag,
+  makeHoloGlowMat, holoStyle, tunnelFrag, phosFrag, displaySpaceStandard,
 } from './world.js';
 
 const WALL_H = 1.35;
@@ -57,6 +57,57 @@ const _sc = new THREE.Vector3();
 const _pv = new THREE.Vector3();
 const ZERO_M4 = new THREE.Matrix4().makeScale(0, 0, 0);
 
+// Insert into a small, sorted nearest-neighbour buffer. Equal distances keep
+// insertion order, matching the stable sort used by the original light pool.
+function insertNearest(scratch, d, item) {
+  const last = scratch.length - 1;
+  if (d >= scratch[last].d) return;
+  let i = last;
+  while (i > 0 && d < scratch[i - 1].d) {
+    scratch[i].d = scratch[i - 1].d;
+    scratch[i].item = scratch[i - 1].item;
+    i--;
+  }
+  scratch[i].d = d;
+  scratch[i].item = item;
+}
+
+// A building is clear of a bore only when its vertical extent misses the
+// shell or its plan footprint stays outside the wall. Ribbon clearance alone
+// is not enough: a tower can pass beside the deck and still cut the tunnel.
+function tunnelHit(b, track, near = null) {
+  const c = near || track.clearance(b.x, b.z);
+  if (!Number.isFinite(c.d)) return false;
+  const zone = tunnelZoneInRange(c.s - 180, c.s + 180);
+  if (!zone || c.s < zone[0] - 180 || c.s > zone[1] + 180) return false;
+  const bottom = b.yC - b.h / 2, top = b.yC + b.h / 2;
+  if (top < c.ty - 5 || bottom > c.ty + 17) return false;
+  const dx = c.px - b.x, dz = c.pz - b.z;
+  const dist = Math.hypot(dx, dz) || 1;
+  const support = (Math.abs(dx / dist) * b.w + Math.abs(dz / dist) * b.d) / 2;
+  return dist - support < c.w / 2 + 6;
+}
+
+function tunnelHitAt(b, p, s, width) {
+  const zone = tunnelZoneInRange(s - 180, s + 180);
+  if (!zone || s < zone[0] - 180 || s > zone[1] + 180) return false;
+  const bottom = b.yC - b.h / 2, top = b.yC + b.h / 2;
+  if (top < p.y - 5 || bottom > p.y + 17) return false;
+  const dx = p.x - b.x, dz = p.z - b.z;
+  const dist = Math.hypot(dx, dz) || 1;
+  const support = (Math.abs(dx / dist) * b.w + Math.abs(dz / dist) * b.d) / 2;
+  return dist - support < width / 2 + 6;
+}
+
+function footprintHit(b, footprints) {
+  for (const p of footprints) {
+    if (Math.abs(b.x - p.x) < (b.w + p.w) / 2 + 2 &&
+      Math.abs(b.z - p.z) < (b.d + p.d) / 2 + 2 &&
+      Math.abs(b.yC - p.yC) < (b.h + p.h) / 2 + 2) return true;
+  }
+  return false;
+}
+
 export class ChunkFactory {
   constructor() {
     this.chunks = new Map();   // k -> record
@@ -68,6 +119,10 @@ export class ChunkFactory {
 
   // ---------------------------------------------------------------- materials
   _shared() {
+    // Materials capture these uniform objects at construction time. Create the
+    // pool first; spreading an uninitialised pool silently left the city and
+    // ribbon without their real light uniforms.
+    this.lightU = makeLightUniforms();
     const fog = () => ({ uFogColor: { value: fogColorUniform() }, uFogDensity: { value: FOG_DENSITY } });
     this.surfMat = new THREE.ShaderMaterial({
       vertexShader: surfVert, fragmentShader: trackFrag,
@@ -108,7 +163,6 @@ export class ChunkFactory {
       transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
       side: THREE.DoubleSide, fog: false,
     });
-    this.lightU = makeLightUniforms();
     this.glowTex = radialTexture();
     this.coneGlowMat = makeConeGlowMat();
     this.shaftMat = makeShaftMat();
@@ -116,7 +170,7 @@ export class ChunkFactory {
     this.adGlowMat = makeAdGlowMat();
     // boards sit out in the smog: let the murk eat them harder than the ribbon
     this.adMat.uniforms.uFogDensity.value = FOG_DENSITY * 1.7;
-    this.coneGeo = new THREE.ConeGeometry(1, 1, 16, 1, true);
+    this.coneGeo = new THREE.ConeGeometry(1, 1, 12, 1, true);
     this.coneGeo.translate(0, 0.5, 0); // pivot at the source
     this.gatePostMat = new THREE.MeshStandardMaterial({ color: 0x1a1712, metalness: 0.7, roughness: 0.45, emissive: 0x2a1608, emissiveIntensity: 0.25 });
     this.gateBeamMat = new THREE.MeshStandardMaterial({ color: 0x14110c, emissive: 0xff7a2a, emissiveIntensity: 0.45, metalness: 0.5, roughness: 0.45 });
@@ -125,7 +179,11 @@ export class ChunkFactory {
     this.fixtureMat = new THREE.MeshStandardMaterial({ color: 0x14121c, metalness: 0.6, roughness: 0.5, emissive: 0x1a1030, emissiveIntensity: 0.4 });
     this.boxGeo = new THREE.BoxGeometry(1, 1, 1);
     this.planeGeo = new THREE.PlaneGeometry(1, 1);
-    this.coneGeo = new THREE.ConeGeometry(1, 1, 12, 1, true);
+    this.portalMat = new THREE.MeshStandardMaterial({ color: 0x17191d, metalness: 0.25, roughness: 0.82, emissive: 0x090b10, emissiveIntensity: 0.35 });
+    this.portalTrimMat = new THREE.MeshStandardMaterial({ color: 0x10151a, metalness: 0.65, roughness: 0.4, emissive: 0x1b7f78, emissiveIntensity: 0.8 });
+    this.portalWindowMat = new THREE.MeshStandardMaterial({ color: 0x090d14, metalness: 0.5, roughness: 0.35, emissive: 0x6b3c18, emissiveIntensity: 0.65 });
+    for (const mat of [this.gatePostMat, this.gateBeamMat, this.pylonMat, this.frameMat, this.fixtureMat,
+      this.portalMat, this.portalTrimMat, this.portalWindowMat]) displaySpaceStandard(mat);
     this.mats = [this.surfMat, this.wallMat, this.padMat, this.cityMat, this.adMat, this.holoMat, this.shaftMat];
     this.tunnelMat = new THREE.ShaderMaterial({
       vertexShader: trackVert, fragmentShader: tunnelFrag,
@@ -139,6 +197,7 @@ export class ChunkFactory {
       side: THREE.DoubleSide, fog: false,
     });
     this.holoGlowMat = makeHoloGlowMat();
+    this._sharedGeos = new Set([this.boxGeo, this.planeGeo, this.coneGeo, this.shaftGeo, ...HOLO_GEOS]);
   }
 
   updateUniforms(time, boost, flash) {
@@ -159,44 +218,46 @@ export class ChunkFactory {
   // ---- real lights: pick the nearest few to the camera, flicker them,
   // billboard their columns, and write the pool uniforms the shaders read
   updateLights(time, camPos) {
-    const cand = [];
+    const nearest = this._nearestLights || (this._nearestLights = Array.from(
+      { length: LIGHT_SLOTS }, () => ({ d: Infinity, item: null })));
+    for (const slot of nearest) { slot.d = Infinity; slot.item = null; }
     for (const rec of this.chunks.values()) {
       for (const L of rec.lights) {
         const dx = L.pos.x - camPos.x, dy = L.pos.y - camPos.y, dz = L.pos.z - camPos.z;
-        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (d < 750) cand.push([d, L]);
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < 750 * 750) insertNearest(nearest, d2, L);
       }
     }
-    cand.sort((a, b) => a[0] - b[0]);
-    const n = Math.min(cand.length, LIGHT_SLOTS);
     for (let i = 0; i < LIGHT_SLOTS; i++) {
-      if (i >= n) { this.lightU.uLI.value[i] = 0; continue; }
-      const L = cand[i][1];
+      const L = nearest[i].item;
+      if (!L) { this.lightU.uLI.value[i] = 0; continue; }
       const fl = 0.7 + 0.3 * (0.6 * Math.sin(time * L.spd + L.ph) + 0.4 * Math.sin(time * L.spd * 2.33 + L.ph * 1.7));
       this.lightU.uLP.value[i].copy(L.pos);
       this.lightU.uLC.value[i].copy(L.col);
-      this.lightU.uLI.value[i] = L.int * fl;
+      // Shader colours are display-space; the old pool values were authored
+      // for a much stronger, now disconnected path and blow out the ribbon.
+      this.lightU.uLI.value[i] = L.int * fl * 0.08;
       L.sprMat.opacity = 0.8 + 0.2 * fl;
     }
     // strip lights: nearest few, flickering, line-segment pools
-    const scand = [];
+    const stripNearest = this._nearestStrips || (this._nearestStrips = Array.from(
+      { length: STRIP_SLOTS }, () => ({ d: Infinity, item: null })));
+    for (const slot of stripNearest) { slot.d = Infinity; slot.item = null; }
     for (const rec of this.chunks.values()) {
       for (const S of rec.strips || []) {
         const dx = S.mid.x - camPos.x, dy = S.mid.y - camPos.y, dz = S.mid.z - camPos.z;
-        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (d < 700) scand.push([d, S]);
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < 700 * 700) insertNearest(stripNearest, d2, S);
       }
     }
-    scand.sort((a, b) => a[0] - b[0]);
-    const ns = Math.min(scand.length, STRIP_SLOTS);
     for (let i = 0; i < STRIP_SLOTS; i++) {
-      if (i >= ns) { this.lightU.uSI.value[i] = 0; continue; }
-      const S = scand[i][1];
+      const S = stripNearest[i].item;
+      if (!S) { this.lightU.uSI.value[i] = 0; continue; }
       const fl = 0.75 + 0.25 * Math.sin(time * S.spd + S.ph);
       this.lightU.uSP.value[i].copy(S.pa);
       this.lightU.uSE.value[i].copy(S.pb);
       this.lightU.uSC.value[i].copy(S.col);
-      this.lightU.uSI.value[i] = S.int * fl;
+      this.lightU.uSI.value[i] = S.int * fl * 0.08;
       S.mat.opacity = 0.85 + 0.15 * fl;
     }
   }
@@ -237,29 +298,73 @@ export class ChunkFactory {
     const names = ['aCurv', 'aWarn'];
     attrArrs.forEach((arr, f) => g.setAttribute(names[f] || 'aAttr' + f, new THREE.Float32BufferAttribute(arr, 1)));
     g.setIndex(idxArr);
-    g.computeVertexNormals();
+    // Custom ribbon shaders read position/UV only; normals are unused.
     return g;
   }
 
-  // Portal mass at a bore mouth: piers, lintel and sill of dark concrete
-  // framing the open cross-section, so the tunnel reads as cut through a
-  // building slab instead of a free-standing tube with a black cap.
+  // A bore mouth is a piece of building, not a free-standing frame. The
+  // opening stays empty while piers, side wings, upper floors and a roof cap
+  // surround it. Each material is instanced, keeping the extra architecture to
+  // three draw calls per mouth.
   _portal(chunk, i, add) {
     const p = chunk.pos[i], r = chunk.right[i], u = chunk.up[i], q = chunk.quat[i];
     const w = chunk.width[i] / 2 + 3;
-    const m = new THREE.Matrix4();
-    const put = (lat, up, sx, sy, sz) => {
-      const mesh = new THREE.Mesh(this.boxGeo, this.tunnelMat);
+    const masses = [], trims = [], windows = [], footprints = [];
+    const put = (bucket, lat, up, sx, sy, sz) => {
       const pos = p.clone().addScaledVector(r, lat).addScaledVector(u, up);
-      m.compose(pos, q, new THREE.Vector3(sx, sy, sz));
-      mesh.matrixAutoUpdate = false;
-      mesh.matrix.copy(m);
-      add(mesh);
+      const m = new THREE.Matrix4().compose(pos, q, new THREE.Vector3(sx, sy, sz));
+      bucket.push(m);
+      // Conservative world AABB of the oriented unit box, used only for
+      // keeping ordinary city masses out of the portal facade.
+      const e = m.elements;
+      footprints.push({
+        x: e[12], yC: e[13], z: e[14],
+        w: Math.abs(e[0]) + Math.abs(e[4]) + Math.abs(e[8]),
+        h: Math.abs(e[1]) + Math.abs(e[5]) + Math.abs(e[9]),
+        d: Math.abs(e[2]) + Math.abs(e[6]) + Math.abs(e[10]),
+      });
     };
-    put(-(w + 4), 6, 8, 26, 7);          // piers
-    put(w + 4, 6, 8, 26, 7);
-    put(0, 19, w * 2 + 16, 6, 7);        // lintel
-    put(0, -7, w * 2 + 16, 6, 7);        // sill
+    const wing = 30;
+    const outer = w + 4 + wing;
+    // The original clear cross-section: inner pier edges are at +/-w and the
+    // lintel/sill leave the bore's 14 m height untouched.
+    put(masses, -(w + 4), 6, 8, 26, 7);
+    put(masses, w + 4, 6, 8, 26, 7);
+    put(masses, 0, 19, w * 2 + 16, 6, 7);
+    put(masses, 0, -7, w * 2 + 16, 6, 7);
+    // Surrounding mass makes the mouth read as an opening cut through a block.
+    put(masses, -(w + 4 + wing / 2), 7, wing, 30, 10);
+    put(masses, w + 4 + wing / 2, 7, wing, 30, 10);
+    put(masses, 0, 34, outer * 2, 24, 10);
+    put(masses, 0, 47, outer * 1.7, 2, 12);
+    // Recessed-looking facade bands and lit window insets, all above or beside
+    // the opening rather than across the racing surface.
+    put(trims, -(w + 0.5), 6, 0.5, 22, 7.6);
+    put(trims, w + 0.5, 6, 0.5, 22, 7.6);
+    put(trims, 0, 16.2, w * 2 + 1, 0.45, 7.6);
+    for (const side of [-1, 1]) {
+      for (let floor = 0; floor < 3; floor++) {
+        put(windows, side * (w + 15), 28 + floor * 6, 10, 2.1, 10.5);
+      }
+      put(windows, side * (w + 15), 8, 10, 2.1, 10.5);
+      put(windows, side * (w + 15), 14, 10, 2.1, 10.5);
+    }
+    for (let floor = 0; floor < 3; floor++) {
+      put(windows, 0, 28 + floor * 6, 12, 2.1, 10.5);
+    }
+    const makeInst = (mat, matrices, occluder = false) => {
+      if (!matrices.length) return;
+      const inst = new THREE.InstancedMesh(this.boxGeo, mat, matrices.length);
+      matrices.forEach((m, index) => inst.setMatrixAt(index, m));
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      if (occluder) inst.layers.enable(1);
+      add(inst);
+    };
+    makeInst(this.portalMat, masses, true);
+    makeInst(this.portalTrimMat, trims);
+    makeInst(this.portalWindowMat, windows);
+    return footprints;
   }
 
   _solidRanges(chunk) {
@@ -293,7 +398,6 @@ export class ChunkFactory {
       a.x, a.y, a.z, c.x, c.y, c.z, d.x, d.y, d.z,
     ], 3));
     g.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0], 2));
-    g.computeVertexNormals();
     return g;
   }
 
@@ -311,14 +415,14 @@ export class ChunkFactory {
     const sAt = (i) => chunk.s0 + i * DS;
 
     // ---- tunnel bore: phosphor-lit tube around the ribbon where the route
-    // dips through the city. The shell clears every building tier on its own
-    // (walls stand 3 m out, ceiling 16 m over the deck, tiers keep 5-6 m of
-    // plan clearance), so the city placement needs no tunnel awareness.
-    const tun = tunnelAt(chunk.s0 + CHUNK_LEN / 2);
+    // dips through the city. Find the actual zone overlapping this chunk, not
+    // just the zone at its midpoint, and put portals only at real mouths.
+    const tun = tunnelZoneInRange(chunk.s0, chunk.s1);
+    const portalFootprints = [];
     let tunRange = null;
     if (tun) {
-      const i0 = clamp(Math.ceil((tun[0] - chunk.s0) / DS), 0, CHUNK_ST);
-      const i1 = clamp(Math.floor((tun[1] - chunk.s0) / DS), 0, CHUNK_ST - 1);
+      const i0 = clamp(Math.ceil((Math.max(tun[0], chunk.s0) - chunk.s0) / DS), 0, CHUNK_ST);
+      const i1 = clamp(Math.floor((Math.min(tun[1], chunk.s1) - chunk.s0) / DS), 0, CHUNK_ST - 1);
       if (i1 - i0 > 8) tunRange = [i0, i1];
     }
     if (tunRange) {
@@ -368,9 +472,16 @@ export class ChunkFactory {
       for (const f of [strip(-1), strip(1), cstrip]) {
         add(new THREE.Mesh(keepGeo(this._ribbon(chunk, [tunRange], f, uvFn)), this.phosMat));
       }
-      // portal masses at both mouths: the bore reads as emerging from a
-      // building slab, with the cross-section left open to enter
-      for (const i of [tunRange[0], tunRange[1]]) this._portal(chunk, i, add);
+      // Portals belong at the zone's actual mouths. A long bore crossing a
+      // chunk boundary must not grow a decorative portal in mid-tunnel.
+      if (tun[0] >= chunk.s0 && tun[0] < chunk.s1) {
+        const i = clamp(Math.round((tun[0] - chunk.s0) / DS), 0, CHUNK_ST - 1);
+        portalFootprints.push(...this._portal(chunk, i, add));
+      }
+      if (tun[1] > chunk.s0 && tun[1] <= chunk.s1) {
+        const i = clamp(Math.round((tun[1] - chunk.s0) / DS), 0, CHUNK_ST - 1);
+        portalFootprints.push(...this._portal(chunk, i, add));
+      }
     }
 
     // ---- surface + walls over solid ranges
@@ -493,13 +604,15 @@ export class ChunkFactory {
         const inst = new THREE.InstancedMesh(this.boxGeo, this.pylonMat, mats.length);
         mats.forEach((m, i) => inst.setMatrixAt(i, m));
         inst.instanceMatrix.needsUpdate = true;
-        inst.frustumCulled = false;
+        // Instance matrices are world-space; conservative bounds let the
+        // renderer cull offscreen chunks without hand-maintained bounds.
+        inst.computeBoundingSphere();
         add(inst);
       }
     }
 
     // ---- city: four tiers + close passes against the corridor
-    const blds = this._city(chunk, track, rnd);
+    const blds = this._city(chunk, track, rnd, portalFootprints);
     rec.blds = blds;
     if (blds.length) {
       const inst = new THREE.InstancedMesh(this.boxGeo, this.cityMat, blds.length);
@@ -509,7 +622,7 @@ export class ChunkFactory {
         b.inst = inst; b.idx = i;
       });
       inst.instanceMatrix.needsUpdate = true;
-      inst.frustumCulled = false;
+      inst.computeBoundingSphere();
       inst.layers.enable(1); // occluder set for the shaft depth prepass
       add(inst);
       // register in the threat hash (expanded by 50 m so late track finds them)
@@ -562,7 +675,7 @@ export class ChunkFactory {
         const inst = new THREE.InstancedMesh(this.shaftGeo, this.shaftMat, smats.length);
         smats.forEach((m, i) => inst.setMatrixAt(i, m));
         inst.instanceMatrix.needsUpdate = true;
-        inst.frustumCulled = false;
+        inst.computeBoundingSphere();
         inst.renderOrder = 6;
         add(inst);
       }
@@ -709,7 +822,7 @@ export class ChunkFactory {
         });
         inst.instanceMatrix.needsUpdate = true;
         if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-        inst.frustumCulled = false;
+        inst.computeBoundingSphere();
         add(inst);
       }
       // halo in each board's own colour, plus its spill into the light pools
@@ -730,7 +843,7 @@ export class ChunkFactory {
           });
           ginst.instanceMatrix.needsUpdate = true;
           if (ginst.instanceColor) ginst.instanceColor.needsUpdate = true;
-          ginst.frustumCulled = false;
+          ginst.computeBoundingSphere();
           ginst.renderOrder = 5;
           add(ginst);
         }
@@ -739,7 +852,7 @@ export class ChunkFactory {
         const inst = new THREE.InstancedMesh(this.boxGeo, this.frameMat, frames.length);
         frames.forEach((m, i) => inst.setMatrixAt(i, m));
         inst.instanceMatrix.needsUpdate = true;
-        inst.frustumCulled = false;
+        inst.computeBoundingSphere();
         add(inst);
       }
     }
@@ -922,6 +1035,14 @@ export class ChunkFactory {
       }
     }
 
+    // Chunk transforms are immutable after attachment. Freeze them so the
+    // depth and color passes do not recompute identical matrices each frame.
+    group.traverse((o) => {
+      if (o.isMesh || o.isGroup || o.isSprite) {
+        if (o.matrixAutoUpdate) o.updateMatrix();
+        o.matrixAutoUpdate = false;
+      }
+    });
     scene.add(group);
     this._recent.push(rec);
     while (this._recent.length > 3) this._recent.shift();
@@ -955,8 +1076,9 @@ export class ChunkFactory {
   // NYC 1916-zoning setback stacks: towers that recede as they climb — a
   // stack of shrinking boxes instead of one slab. Each step is its own AABB
   // entry, so threat kills, signage and light pools work per step.
-  _stack(out, x, z, w, d, h, rnd) {
+  _stack(out, x, z, w, d, h, rnd, accept = null) {
     const segs = h > 260 ? 3 : h > 110 ? 2 : 1;
+    const push = (b) => accept ? accept(b) : out.push(b);
     const fr = [];
     let acc = 0;
     for (let i = 0; i < segs; i++) {
@@ -967,7 +1089,7 @@ export class ChunkFactory {
     let cw = w, cd = d, y0 = GRID_Y;
     for (let i = 0; i < segs; i++) {
       const segH = (h * fr[i]) / acc;
-      out.push({ x, yC: y0 + segH / 2, z, w: cw, h: segH, d: cd });
+      push({ x, yC: y0 + segH / 2, z, w: cw, h: segH, d: cd });
       y0 += segH;
       const shrink = 0.7 + rnd() * 0.18;
       cw *= shrink;
@@ -976,12 +1098,12 @@ export class ChunkFactory {
     // occasional slim penthouse crown above the last setback
     if (segs > 1 && rnd() < 0.55) {
       const ch = h * 0.1;
-      out.push({ x, yC: y0 + ch / 2, z, w: cw * 0.62, h: ch, d: cd * 0.62 });
+      push({ x, yC: y0 + ch / 2, z, w: cw * 0.62, h: ch, d: cd * 0.62 });
     }
   }
 
   // ---------------------------------------------------------------- city tiers
-  _city(chunk, track, rnd) {
+  _city(chunk, track, rnd, portalFootprints = []) {
     const mats = [];   // {x, yC, z, w, h, d}
     const density = track.districtCfgAt((chunk.s0 + chunk.s1) / 2).density
       * (HASH_LOW ? 0.6 : 1);
@@ -1001,6 +1123,13 @@ export class ChunkFactory {
       const sup = (Math.abs(dx / l) * ex + Math.abs(dz / l) * ez) / 2;
       // deck edge = width/2 + margin, so keep half the box outside it
       return c.d - sup - c.w / 2 >= 5;
+    };
+
+    const addMass = (b, c = null) => {
+      // Use the clearance sample already computed by the tier when available;
+      // this keeps the tunnel pass from adding another global hash query to
+      // every coarse-city candidate.
+      if (!tunnelHit(b, track, c) && !footprintHit(b, portalFootprints)) mats.push(b);
     };
 
     const aabb = (pad) => {
@@ -1030,8 +1159,8 @@ export class ChunkFactory {
           const topY = GRID_Y + h;
           const faceGap = c.d - Math.hypot(w, dp) / 2;
           if (topY > c.ty - 22 && (faceGap < c.w / 2 + 6 || topY > c.ty + 140)) continue;
-          if (h > 90) this._stack(mats, jx, jz, w, dp, h, rnd);
-          else mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
+          if (h > 90) this._stack(mats, jx, jz, w, dp, h, rnd, (b) => addMass(b, c));
+          else addMass({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp }, c);
         }
       }
     }
@@ -1053,8 +1182,8 @@ export class ChunkFactory {
           const h = rnd() < 0.25
             ? 8 + rnd() * rnd() * 30
             : Math.max(14, c.ty - GRID_Y + 28 + rnd() * rnd() * 110);
-          if (h > 90) this._stack(mats, jx, jz, w, dp, h, rnd);
-          else mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
+          if (h > 90) this._stack(mats, jx, jz, w, dp, h, rnd, (b) => addMass(b, c));
+          else addMass({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp }, c);
         }
       }
     }
@@ -1074,7 +1203,7 @@ export class ChunkFactory {
           const topY = GRID_Y + h;
           const faceGap = c.d - Math.hypot(w, dp) / 2;
           if (topY > c.ty - 22 && faceGap < c.w / 2 + 5) continue;
-          mats.push({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp });
+          addMass({ x: jx, yC: GRID_Y + h / 2, z: jz, w, h, d: dp }, c);
         }
       }
     }
@@ -1093,7 +1222,7 @@ export class ChunkFactory {
         const pz = chunk.pos[i].z + chunk.right[i].z * side * d;
         const h = Math.max(14, chunk.pos[i].y - GRID_Y + 30 + rnd() * rnd() * 110);
         if (!clearsRibbon(px, pz, fp, w, GRID_Y + h)) continue;
-        mats.push({ x: px, yC: GRID_Y + h / 2, z: pz, w: fp, h, d: w });
+        addMass({ x: px, yC: GRID_Y + h / 2, z: pz, w: fp, h, d: w });
       }
     }
 
@@ -1112,7 +1241,7 @@ export class ChunkFactory {
           ? chunk.pos[i].y - GRID_Y + 20 + rnd() * 95
           : 8 + rnd() * 20;
         if (!clearsRibbon(px, pz, fp, fp, GRID_Y + h)) continue;
-        mats.push({ x: px, yC: GRID_Y + h / 2, z: pz, w: fp, h, d: fp });
+        addMass({ x: px, yC: GRID_Y + h / 2, z: pz, w: fp, h, d: fp });
       }
     }
 
@@ -1131,7 +1260,7 @@ export class ChunkFactory {
         if (c.d < 170) continue;
         const h = 420 + rnd() * 480;
         const w = 30 + rnd() * 26;
-        this._stack(mats, px, pz, w, w * (0.7 + rnd() * 0.6), h, rnd);
+        this._stack(mats, px, pz, w, w * (0.7 + rnd() * 0.6), h, rnd, (b) => addMass(b, c));
       }
     }
 
@@ -1147,12 +1276,20 @@ export class ChunkFactory {
       const i = n - track.n0;
       if (i < 0 || i >= track.pos.length) continue;
       const p = track.pos[i];
+      const s = n * DS;
+      const width = track.widthAt(s);
       const key = Math.floor(p.x / BCELL) + ',' + Math.floor(p.z / BCELL);
       const arr = this._bHash.get(key);
       if (!arr) continue;
       for (const ent of arr) {
         const b = ent.b;
         if (b.dead) continue;
+        if (tunnelHitAt(b, p, s, width)) {
+          b.dead = true;
+          ent.b.inst.setMatrixAt(ent.b.idx, ZERO_M4);
+          ent.b.inst.instanceMatrix.needsUpdate = true;
+          continue;
+        }
         const dx = Math.max(0, Math.abs(p.x - b.x) - b.w / 2);
         const dz = Math.max(0, Math.abs(p.z - b.z) - b.d / 2);
         if (dx * dx + dz * dz > 64) continue;      // 8 m clear: fine
@@ -1171,25 +1308,33 @@ export class ChunkFactory {
     if (!rec) return;
     this.chunks.delete(k);
     this._recent = this._recent.filter((r) => r !== rec);
-    // purge building hash entries
-    for (const ent of rec.hashEnts) {
-      const arr = this._bHash.get(ent.key);
-      if (arr) {
-        const ix = arr.indexOf(ent);
-        if (ix >= 0) arr.splice(ix, 1);
-        if (!arr.length) this._bHash.delete(ent.key);
-      }
+    // Purge each affected hash cell once instead of repeatedly indexOf/splicing
+    // the same arrays for every building entry.
+    const affected = new Set();
+    for (const ent of rec.hashEnts) affected.add(ent.key);
+    for (const key of affected) {
+      const arr = this._bHash.get(key);
+      if (!arr) continue;
+      const kept = arr.filter((ent) => ent.rec !== rec);
+      if (kept.length) this._bHash.set(key, kept);
+      else this._bHash.delete(key);
     }
     scene.remove(rec.group);
-    for (const g of rec.geos) g.dispose();
     for (const L of rec.lights || []) { L.sprMat.dispose(); L.coneMat.dispose(); }
     for (const S of rec.strips || []) S.mat.dispose();
+
+    // Own per-chunk geometry once, release instance buffers, and leave the
+    // factory's shared geometries alive for subsequent chunks.
+    const disposed = new Set();
+    const disposeGeo = (g) => {
+      if (!g || this._sharedGeos.has(g) || disposed.has(g)) return;
+      disposed.add(g);
+      g.dispose();
+    };
+    for (const g of rec.geos) disposeGeo(g);
     rec.group.traverse((o) => {
-      if ((o.isMesh || o.isInstancedMesh) && o.geometry &&
-        o.geometry !== this.boxGeo && o.geometry !== this.planeGeo && o.geometry !== this.coneGeo &&
-        !HOLO_GEOS.includes(o.geometry)) {
-        o.geometry.dispose();
-      }
+      if (o.isInstancedMesh) o.dispose();
+      if (o.geometry) disposeGeo(o.geometry);
     });
     if (rec.bannerMat) { rec.bannerMat.map?.dispose(); rec.bannerMat.dispose(); }
     for (const m of rec.holoMats || []) m.dispose();

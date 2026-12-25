@@ -41,8 +41,25 @@ export function tunnelZoneAt(cell) {
 export function tunnelAt(s) {
   return tunnelZoneAt(Math.floor(s / TUN_CELL));
 }
+// Return the bore overlapping a station range. A chunk can contain a mouth
+// even when its midpoint is outside the bore, so callers must not rely only on
+// tunnelAt(chunkMidpoint).
+export function tunnelZoneInRange(a, b) {
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  // Zones can overrun their nominal cell by up to 500 m, so include the
+  // neighbouring cells as well as the cells touched by the range.
+  const c0 = Math.floor(lo / TUN_CELL) - 1, c1 = Math.floor(hi / TUN_CELL) + 1;
+  let best = null, bestOverlap = 0;
+  for (let cell = c0; cell <= c1; cell++) {
+    const z = tunnelZoneAt(cell);
+    if (!z) continue;
+    const overlap = Math.min(z[1], hi) - Math.max(z[0], lo);
+    if (overlap > bestOverlap) { best = z; bestOverlap = overlap; }
+  }
+  return best;
+}
 function gapTouchesTunnel(a, b) {
-  for (let cell = Math.floor(a / TUN_CELL); cell <= Math.floor(b / TUN_CELL); cell++) {
+  for (let cell = Math.floor(a / TUN_CELL) - 1; cell <= Math.floor(b / TUN_CELL) + 1; cell++) {
     const z = tunnelZoneAt(cell);
     if (!z) continue;
     // only mouth-straddling gaps are broken: half the cut inside the shell,
@@ -58,6 +75,7 @@ const GEN_CTX = 200;          // extra metres generated past the ensure target
 const FIN_B_ST = 160;         // stations: bank/warn finalisation margin (200 m)
 const FIN_V_ST = 1200;        // stations: speed-profile finalisation margin (1500 m)
 const TRIM_BEHIND = 450;      // stations kept behind the ship before trimming
+const TRIM_BATCH = 256;       // compact arrays in batches, not one station at a time
 const PROF_MULT = 1.16;
 const KR = 0.00014;           // curvature change rate limit (per metre)
 const HIST_CELL = 128;        // metres, building-clearance hash cell (live window)
@@ -145,9 +163,15 @@ export class StreamTrack {
       const i = this._dBounds.length - 1;
       this._dBounds.push(this._dBounds[i] + this._districtCfg(i).len);
     }
-    let i = 0;
-    while (this._dBounds[i + 1] <= s) i++;
-    return i;
+    // Find the last boundary at or before s. The bounds array grows forever,
+    // so a linear scan from zero becomes more expensive as the run continues.
+    let lo = 0, hi = this._dBounds.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this._dBounds[mid] <= s) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
   }
 
   districtCfgAt(s) { return this._districtCfg(this.districtAt(s)); }
@@ -288,7 +312,13 @@ export class StreamTrack {
     const wBlend = smoothstep(0, 1, clamp(elapsed / g.wTrans, 0, 1));
     g.wCur = g.wFrom + (g.wTarget - g.wFrom) * wBlend;
     const w = g.wCur;
-    return { x: g.x, y: g.y, z: g.z, tx: c / nrm, ty: g.grade / nrm, tz: sn / nrm, kappa: g.kappa, w };
+    // _appendStation consumes this immediately; reuse the transient object
+    // rather than allocating one per generated station.
+    const raw = this._raw || (this._raw = {});
+    raw.x = g.x; raw.y = g.y; raw.z = g.z;
+    raw.tx = c / nrm; raw.ty = g.grade / nrm; raw.tz = sn / nrm;
+    raw.kappa = g.kappa; raw.w = w;
+    return raw;
   }
 
   _appendStation() {
@@ -417,7 +447,10 @@ export class StreamTrack {
     // FIN_V_ST exceeds it), then jump-lip commitment floors.
     const a0 = Math.max(this.n0 + 1, this.finV);
     const a1 = this.nGen;
-    if (a1 > a0) {
+    // The pass also maintains look-ahead values, but only newly finalised
+    // stations can affect the ship. Avoid recomputing the whole braking shadow
+    // on frames where generation did not advance the finalisation front.
+    if (uptoV > this.finV && a1 > a0) {
       const vmax = 168 * PROF_MULT;
       for (let a = a0; a < a1; a++) {
         const i = slot(a);
@@ -483,13 +516,12 @@ export class StreamTrack {
 
   trim(shipS) {
     const keep = Math.floor(shipS / DS) - TRIM_BEHIND;
-    if (this.n0 >= keep) return;
-    const cut = Math.min(keep - this.n0, 256);
-    for (const arr of [this.pos, this.tan, this.up, this.right, this.quat,
-      this.width, this.bank, this.curv, this.warn, this.solid, this.vprof]) {
-      arr.splice(0, cut);
-    }
-    this.n0 += cut;
+    const pending = keep - this.n0;
+    if (pending <= 0) return;
+
+    // Feature and clearance housekeeping stays current on every call, even
+    // when array compaction is deferred. This keeps clearance queries scoped
+    // to the same live window as before.
     const cutoff = shipS - 500;
     if (this.pads.length && this.pads[0].s1 < cutoff) {
       this.pads = this.pads.filter((p) => p.s1 >= cutoff);
@@ -500,11 +532,25 @@ export class StreamTrack {
     // evict clearance points that have left the window (kept inside the trim
     // margin so clearance() never maps an evicted station back into the arrays)
     for (const [key, arr] of this._hist) {
-      let w = 0;
-      for (let i = 0; i < arr.length; i++) if (arr[i][3] >= cutoff) arr[w++] = arr[i];
-      arr.length = w;
-      if (!w) this._hist.delete(key);
+      // Points are appended in station order, so expired entries are a prefix.
+      let first = 0;
+      while (first < arr.length && arr[first][3] < cutoff) first++;
+      if (first === arr.length) this._hist.delete(key);
+      else if (first > 0) {
+        arr.copyWithin(0, first);
+        arr.length -= first;
+      }
     }
+
+    // splice(0, cut) shifts every remaining element. Compaction in bounded
+    // batches avoids repeated whole-window shifts while keeping memory flat.
+    if (pending < TRIM_BATCH) return;
+    const cut = Math.min(pending, TRIM_BATCH);
+    for (const arr of [this.pos, this.tan, this.up, this.right, this.quat,
+      this.width, this.bank, this.curv, this.warn, this.solid, this.vprof]) {
+      arr.splice(0, cut);
+    }
+    this.n0 += cut;
   }
 
   // ---------------------------------------------------------------- chunk features
@@ -603,8 +649,23 @@ export class StreamTrack {
   }
 
   curvAt(s) {
-    const i = clamp(Math.round(s / DS - this.n0), 0, this.curv.length - 1);
-    return this.curv[i];
+    // Interpolate curvature just like widthAt(): a rounded sample makes the
+    // steering target step at every 1.25 m station on fast corners.
+    const f = s / DS - this.n0;
+    const n = this.curv.length;
+    const i = clamp(Math.floor(f), 0, n - 2);
+    const a = clamp(f - Math.floor(f), 0, 1);
+    return lerp(this.curv[i], this.curv[i + 1], a);
+  }
+
+  widthAt(s) {
+    // The AI only needs the ribbon width. Avoid the quaternion slerp and axis
+    // transforms that frameAt() performs for a full pose.
+    const f = s / DS - this.n0;
+    const n = this.pos.length;
+    const i = clamp(Math.floor(f), 0, n - 2);
+    const a = clamp(f - Math.floor(f), 0, 1);
+    return lerp(this.width[i], this.width[i + 1], a);
   }
 
   inPad(s, t) {
@@ -624,11 +685,34 @@ export class StreamTrack {
     return this.solid[i];
   }
 
-  // racing line: a gentle organic weave around the centreline
+  // A lightweight racing line, evaluated on demand so the streaming window
+  // needs no second full-length array. The track's +t axis points to the
+  // ship's left and +curvature is a left turn, so the apex is +sign(curv).
+  // Approach from the outside, move to the inside as curvature builds, then
+  // let the line relax into the next corner or back onto the road.
   lineT(s) {
-    const w = this.frameAt(s, this._lfr || (this._lfr = {})).width;
-    const amp = Math.max(0, w / 2 - 3) * 0.4;
-    return amp * (Math.sin(s * 0.0067 + 1.7) * 0.6 + Math.sin(s * 0.0023 + 4.1) * 0.4);
+    const w = this.widthAt(s);
+    const usable = Math.max(0, w / 2 - 3.2);
+    const amp = usable * 0.82;
+    const kNow = this.curvAt(s);
+    const kNext = this.curvAt(s + 55);
+    const kFar = this.curvAt(s + 135);
+    const now = smoothstep(0.0012, 0.0075, Math.abs(kNow));
+    const next = smoothstep(0.0012, 0.0075, Math.abs(kNext));
+    const far = smoothstep(0.0012, 0.0075, Math.abs(kFar));
+    const direction = Math.sign(kNow || kNext || kFar) || 1;
+    const nextDirection = Math.sign(kNext || kFar) || direction;
+
+    // Inside at the apex; outside on the approach when the corner is still
+    // only visible in the look-ahead samples. The small weave keeps straights
+    // alive without pulling the car back to the centreline in a corner.
+    const apex = direction * amp * now;
+    const entry = -nextDirection * amp * next * (1 - now) * 0.9;
+    const farEntry = -nextDirection * amp * far * (1 - next) * (1 - now) * 0.35;
+    const weave = usable * 0.075 * (
+      Math.sin(s * 0.0067 + 1.7) * 0.6 + Math.sin(s * 0.0023 + 4.1) * 0.4
+    ) * (1 - Math.max(now, next));
+    return clamp(apex + entry + farEntry + weave, -usable, usable);
   }
 
   computeRacingLine() { /* streaming track has no precomputed line */ }

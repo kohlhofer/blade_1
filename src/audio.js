@@ -54,6 +54,16 @@ export class AudioSys {
   setSfxOn(on) {
     this.sfxOn = on;
     if (this.sfx) this.sfx.gain.value = on ? 0.85 : 0;
+    if (!on && this.ctx) {
+      // The bus is already silent. Ramp continuous voices down as well so
+      // unmuting cannot briefly replay a stale grind or engine level.
+      const t = this.ctx.currentTime;
+      if (this.grindG) this.grindG.gain.setTargetAtTime(0, t, 0.06);
+      for (const e of this._engines.values()) {
+        e.g.gain.setTargetAtTime(0, t, 0.1);
+        e.ng.gain.setTargetAtTime(0, t, 0.15);
+      }
+    }
   }
 
   addEngine(ship) {
@@ -78,7 +88,9 @@ export class AudioSys {
 
   updateEngine(ship, dt, focus) {
     const e = this._engines.get(ship.id);
-    if (!e || !this.ctx) return;
+    // A muted bus still has live nodes, but scheduling their automation every
+    // frame only burns CPU while nothing audible can change.
+    if (!e || !this.ctx || !this.sfxOn) return;
     const sn = ship.speedNorm;
     const t = this.ctx.currentTime;
     const f = 52 + 250 * sn + (ship.boostActive ? 40 : 0) + Math.sin(t * 31) * 2;
@@ -162,7 +174,7 @@ export class AudioSys {
   }
   // continuous wall grind; x 0..1, sn normalised speed
   setGrind(x, sn) {
-    if (!this.ctx || !this.grindG) return;
+    if (!this.ctx || !this.grindG || !this.sfxOn) return;
     const t = this.ctx.currentTime;
     this.grindG.gain.setTargetAtTime(x * 0.13, t, 0.06);
     this._grindF.frequency.setTargetAtTime(900 + 2600 * sn, t, 0.1);

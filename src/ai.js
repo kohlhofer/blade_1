@@ -19,7 +19,7 @@ export class AIController {
   update(ship, dt) {
     const tr = this.tr;
     const vh = Math.max(ship.vf, 0);
-    const look = clamp(16 + vh * 0.55, 26, 115);
+    const look = clamp(14 + vh * 0.38, 24, 88);
 
     // organic error: lock up or get loose now and then
     if (this.mistake > 0) this.mistake -= dt;
@@ -36,16 +36,18 @@ export class AIController {
       const ds = tr.deltaS(ship.s, (p.s0 + p.s1) / 2);
       if (ds > 12 && ds < 85) {
         const c = (p.t0 + p.t1) / 2;
-        targetT += clamp(c - targetT, -3.5, 3.5);
+        // Blend toward the pad lane instead of adding a fixed 3.5 m nudge;
+        // the old cap made distant lane changes barely visible to pursuit.
+        targetT += (c - targetT) * 0.72;
         break;
       }
     }
 
-    // --- wall hygiene: pull the target line off the edge before it bites,
-    // so a wide entry scrubs in the middle instead of riding the wall
+    // --- wall hygiene: the target itself must stay on the ribbon, not just
+    // correct after the ship has already drifted into a wall.
     if (ship.grounded) {
-      const wlim = ship.frame.width / 2 - 2.2;
-      if (Math.abs(ship.t) > wlim) targetT = clamp(targetT, -wlim, wlim);
+      const wlim = tr.widthAt(ship.s + look) / 2 - 2.2;
+      targetT = clamp(targetT, -wlim, wlim);
     }
 
     // --- steer (pure pursuit) ---

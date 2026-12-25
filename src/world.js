@@ -459,6 +459,10 @@ export const cityFrag = `
     // hashes here proved driver-fragile — some GPUs rendered them to black)
     vec3 col = vec3(0.115, 0.105, 0.095) * (0.80 + 0.30 * b1) * (0.85 + 0.30 * b2)
       + vec3(0.02, 0.018, 0.015); // ambient floor: close faces never go pure void
+    // A real face-light term gives the box masses different values on different
+    // sides. Without it every facade reads as the same flat orange card.
+    vec3 sunDir = normalize(vec3(0.28, 0.11, -1.0));
+    col *= 0.72 + 0.28 * max(dot(n, sunDir), 0.0);
     if (abs(n.y) < 0.5) {
       // facade: window grid in world axes, seeded per building
       vec3 t = normalize(cross(vec3(0.0, 1.0, 0.0), n));
@@ -472,6 +476,16 @@ export const cityFrag = `
       vec2 g = vec2(u / cs.x + shear, v / cs.y);
       vec2 cell = floor(g);
       vec2 f = fract(g);
+      // Procedural relief: perturb the facade normal around each recessed
+      // opening and darken its jambs. This adds depth without another mesh or
+      // a texture fetch, and the existing setback stacks provide silhouette
+      // relief at the skyline.
+      vec2 edge = min(f, 1.0 - f);
+      float jamb = 1.0 - smoothstep(0.025, 0.20, min(edge.x, edge.y));
+      vec3 reliefN = normalize(n + t * (f.x - 0.5) * 0.42
+        + vec3(0.0, 1.0, 0.0) * (f.y - 0.5) * 0.28);
+      col *= 0.80 + 0.20 * max(dot(reliefN, sunDir), 0.0);
+      col *= 1.0 - 0.26 * jamb;
       float ci = cell.x * 7.13 + cell.y * 3.71 + b3 * 91.0;
       float h = h11(ci);
       // most windows are dark; the lit ones are sodium or sick fluorescent
@@ -586,9 +600,9 @@ export const cityFrag = `
     // sodium wash bleeding up from the streets: an intense warm glow pooled
     // at the floor that climbs the towers and dies a few hundred metres up
     float dy = max(vWorld.y - ${GRID_Y}.0, 0.0);
-    col += vec3(1.0, 0.44, 0.15) * exp(-dy * 0.013) * 0.50;
-    col += vec3(1.0, 0.62, 0.26) * exp(-dy * 0.055) * 0.34;
-    col += vec3(0.070, 0.040, 0.018) * exp(-dy * 0.008);
+    col += vec3(1.0, 0.44, 0.15) * exp(-dy * 0.013) * 0.30;
+    col += vec3(1.0, 0.62, 0.26) * exp(-dy * 0.055) * 0.20;
+    col += vec3(0.045, 0.030, 0.018) * exp(-dy * 0.008);
     {
       float t1 = clamp((vWorld.y + 78.0) / 128.0, 0.0, 1.0);
       float t2 = clamp((vWorld.y - 50.0) / 70.0, 0.0, 1.0);
@@ -612,8 +626,9 @@ export const cityFrag = `
     }
     col = applyFog(col, vWorld);
     // aerial perspective: the smog closes over distance until the far city
-    // is nothing but a suggestion — towers dissolve into the haze
-    col = mix(col, vec3(0.40, 0.21, 0.11), smoothstep(60.0, 750.0, length(vWorld - cameraPosition)));
+    // is nothing but a suggestion — towers dissolve into the haze without
+    // turning every nearby facade into the same orange card
+    col = mix(col, vec3(0.24, 0.16, 0.12), smoothstep(120.0, 1100.0, length(vWorld - cameraPosition)) * 0.65);
     gl_FragColor = vec4(col, 1.0);
   }`;
 
@@ -820,7 +835,9 @@ export const holoVert = `
   uniform float uTime;
   uniform float uSeed;
   varying vec3 vN; varying vec3 vW;
+  varying float vHoloFd; varying float vHoloA; varying float vHoloWin; varying float vHoloLit;
   float h11(float x) { return fract(sin(x * 127.1) * 43758.5453); }
+  float hash21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
   void main() {
     // uSeed is computed once in JS (holoStyle) and fed to the form, its halo
     // and the street spill: the three can never disagree about hue
@@ -828,11 +845,16 @@ export const holoVert = `
     // glitch envelope: 0 settled, 1 while the distance curve is still moving.
     // In that window the form stutters into (or out of) place instead of
     // fading: rotation kicks, scale pops and height bands shear sideways.
-    vec4 wp0 = modelMatrix * vec4(position, 1.0);
-    float fd = length(wp0.xyz - cameraPosition);
-    float A = smoothstep(1100.0, 300.0, fd);
+    // Evaluate the envelope at the object centre, once, and share it with the
+    // fragment stage. Deformed vertices must not change the blink clock.
+    vec4 center = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+    float fd = length(center.xyz - cameraPosition);
+    float A = 1.0 - smoothstep(300.0, 1100.0, fd);
     float win = A * (1.0 - A) * 4.0;
     float st = floor(uTime * 12.0 + s * 9.0);
+    float lit = step(1.0 - 0.25 * win, hash21(vec2(st, s * 5.0)));
+    vHoloFd = fd; vHoloA = A; vHoloWin = win;
+    vHoloLit = mix(1.0, lit, step(0.15, win));
     // per-form spin: axis, direction and speed all seeded, so cubes tumble
     // sideways and tubes roll on tilted axes instead of every form spinning
     // like a globe
@@ -867,6 +889,7 @@ export const holoFrag = `
   uniform float uTime;
   uniform float uSeed;
   varying vec3 vN; varying vec3 vW;
+  varying float vHoloFd; varying float vHoloA; varying float vHoloWin; varying float vHoloLit;
   float hash21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
   void main() {
     float s = uSeed;
@@ -879,16 +902,10 @@ export const holoFrag = `
     float scan = 0.62 + 0.38 * sin(vW.y * 13.0 - t * 8.0);
     float flick = 0.82 + 0.18 * hash21(vec2(floor(t * 12.0), s * 7.0));
     // a dropout band climbs the form every few seconds
-    float drop = 1.0 - 0.55 * smoothstep(0.06, 0.0, abs(fract(vW.y * 0.05 + t * 0.11 + s) - 0.5) - 0.02);
+    float drop = 1.0 - 0.55 * (1.0 - smoothstep(0.0, 0.06, abs(fract(vW.y * 0.05 + t * 0.11 + s) - 0.5) - 0.02));
     float a = (0.14 + fres * 1.55) * scan * flick * drop;
-    float fd = length(vW - cameraPosition);
-    float A = smoothstep(1100.0, 300.0, fd);
-    float win = A * (1.0 - A) * 4.0;
-    a *= A;
-    // while in transit the projection blinks on in bursts instead of fading
-    float st = floor(t * 12.0 + s * 9.0);
-    float lit = step(1.0 - 0.25 * win, hash21(vec2(st, s * 5.0)));
-    a *= mix(1.0, lit, step(0.15, win));
+    float fd = vHoloFd;
+    a *= vHoloA * vHoloLit;
     // dissolve up close: flying through a projection should read as a
     // pass-through, not a flood of the lens
     a *= smoothstep(10.0, 40.0, fd);
@@ -923,6 +940,7 @@ export function makeHoloGlowMat() {
   return new THREE.ShaderMaterial({
     vertexShader: `
       varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
+      varying float vHoloFd; varying float vHoloA; varying float vHoloWin; varying float vHoloLit;
       uniform float uTime;
       uniform float uSeed;
       float hash21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
@@ -933,9 +951,13 @@ export function makeHoloGlowMat() {
         vUv = uv;
         // the bloom pops in size with the form while both are in transit
         float fd = length(t - cameraPosition);
-        float A = smoothstep(1100.0, 300.0, fd);
+        float A = 1.0 - smoothstep(300.0, 1100.0, fd);
         float win = A * (1.0 - A) * 4.0;
         float st = floor(uTime * 12.0 + uSeed * 9.0);
+        float j1 = hash21(vec2(st, uSeed * 5.0));
+        float lit = step(1.0 - 0.25 * win, j1);
+        vHoloFd = fd; vHoloA = A; vHoloWin = win;
+        vHoloLit = mix(1.0, lit, step(0.15, win));
         float j2 = hash21(vec2(st * 1.7, uSeed * 7.0));
         float sc = length(mat3(modelMatrix)[0]) * (1.0 + (j2 - 0.5) * win * 0.4);
         // billboard the unit quad toward the camera, scaled by the mesh scale
@@ -949,11 +971,12 @@ export function makeHoloGlowMat() {
       uniform float uTime;
       uniform float uSeed;
       varying vec2 vUv; varying vec3 vCol; varying vec3 vW;
+      varying float vHoloFd; varying float vHoloA; varying float vHoloWin; varying float vHoloLit;
       float hash21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
       void main() {
-        float fd = length(vW - cameraPosition);
-        float A = smoothstep(1100.0, 300.0, fd);
-        float win = A * (1.0 - A) * 4.0;
+        float fd = vHoloFd;
+        float A = vHoloA;
+        float win = vHoloWin;
         float st = floor(uTime * 12.0 + uSeed * 9.0);
         float j1 = hash21(vec2(st, uSeed * 5.0));
         float j2 = hash21(vec2(st * 1.7, uSeed * 7.0));
@@ -962,10 +985,11 @@ export function makeHoloGlowMat() {
         float r = length(c) * 2.0 * (1.0 + (j2 - 0.5) * win * 0.6);
         float g = exp(-r * r * 4.0);
         float fl = 0.85 + 0.15 * sin(uTime * 5.0 + vW.x * 0.4 + vW.y * 0.3);
-        // same blink clock as the form: both stutter in together
-        float lit = step(1.0 - 0.25 * win, j1);
-        float blink = mix(1.0, lit, step(0.15, win));
-        float a = g * fl * 0.55 * A * blink * smoothstep(20.0, 90.0, fd);
+        // Use the exact blink value computed for the form in its vertex stage.
+        float blink = vHoloLit;
+        // Match the form's near-field envelope exactly: the halo must arrive
+        // with the projection, not fade in after it is already solid.
+        float a = g * fl * 0.42 * A * blink * smoothstep(10.0, 40.0, fd);
         // dies with the form it wraps: same failure envelope
         float cyc = 18.0 + fract(uSeed * 7.31) * 26.0;
         float ts = mod(uTime + fract(uSeed * 3.7) * cyc, cyc);
@@ -1012,109 +1036,182 @@ const sparkFrag = `
   }`;
 
 // ---------------------------------------------------------------- ship mesh
+// The scene is rendered into a linear offscreen target and copied raw to the
+// display. Custom city shaders already write display-space values; lit
+// Three materials need the matching transfer here or dark metal collapses to
+// black. Basic/emissive effects deliberately keep their existing pipeline.
+export function displaySpaceStandard(material) {
+  material.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <colorspace_fragment>',
+      'gl_FragColor.rgb = pow(max(gl_FragColor.rgb, vec3(0.0)), vec3(0.45454545));'
+    );
+  };
+  material.customProgramCacheKey = () => 'display-space-standard';
+  return material;
+}
+
 function buildShipMesh(color, withLight) {
   const g = new THREE.Group();
   const col = new THREE.Color(color);
-
-  const shape = new THREE.Shape();
-  shape.moveTo(0, 2.7);
-  shape.lineTo(1.02, -0.2);
-  shape.lineTo(1.24, -1.55);
-  shape.lineTo(0.55, -2.3);
-  shape.lineTo(-0.55, -2.3);
-  shape.lineTo(-1.24, -1.55);
-  shape.lineTo(-1.02, -0.2);
-  shape.closePath();
-  const hullGeo = new THREE.ExtrudeGeometry(shape, { depth: 0.4, bevelEnabled: true, bevelSize: 0.1, bevelThickness: 0.09, bevelSegments: 2 });
-  hullGeo.rotateX(-Math.PI / 2);
-  // hull reads as the ship's team colour against the dark ribbon: lit albedo
-  // plus a soft emissive tint so the silhouette never collapses to black
   const hullMat = new THREE.MeshStandardMaterial({
-    color: col.clone().lerp(new THREE.Color(0x8fa3c8), 0.32), metalness: 0.5, roughness: 0.42,
-    emissive: col.clone().multiplyScalar(0.22), emissiveIntensity: 0.55,
+    color: col.clone().lerp(new THREE.Color(0x59636e), 0.72),
+    metalness: 0.82, roughness: 0.3,
+    emissive: col.clone().multiplyScalar(0.06), emissiveIntensity: 0.25,
   });
+  const panelMat = new THREE.MeshStandardMaterial({ color: 0x2b333d, metalness: 0.84, roughness: 0.32 });
+  const wingMat = new THREE.MeshStandardMaterial({ color: 0x171d26, metalness: 0.86, roughness: 0.36, side: THREE.DoubleSide });
+  const finMat = new THREE.MeshStandardMaterial({ color: 0x10131f, metalness: 0.86, roughness: 0.34 });
+  const engMat = new THREE.MeshStandardMaterial({ color: 0x0d0f18, metalness: 0.92, roughness: 0.28 });
+  for (const mat of [hullMat, panelMat, wingMat, finMat, engMat]) displaySpaceStandard(mat);
+
+  // Long, low planform with a pointed nose and a broad armoured tail. The
+  // shape is extruded once; the separate wings below add the cruiser silhouette
+  // without turning the hull into a stack of primitive boxes.
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 3.4);
+  shape.lineTo(0.72, 1.45);
+  shape.lineTo(1.5, -0.55);
+  shape.lineTo(1.9, -1.85);
+  shape.lineTo(1.25, -2.6);
+  shape.lineTo(0.55, -2.35);
+  shape.lineTo(-0.55, -2.35);
+  shape.lineTo(-1.25, -2.6);
+  shape.lineTo(-1.9, -1.85);
+  shape.lineTo(-1.5, -0.55);
+  shape.lineTo(-0.72, 1.45);
+  shape.closePath();
+  const hullGeo = new THREE.ExtrudeGeometry(shape, { depth: 0.34, bevelEnabled: true, bevelSize: 0.08, bevelThickness: 0.07, bevelSegments: 2 });
+  hullGeo.rotateX(-Math.PI / 2);
   const hull = new THREE.Mesh(hullGeo, hullMat);
   hull.rotation.y = Math.PI;
   g.add(hull);
+  // A rounded central fuselage sits over the planform, giving the cruiser a
+  // volumetric spine instead of a flat triangular top face.
+  const fuselage = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 12), hullMat);
+  fuselage.scale.set(0.78, 0.34, 2.65);
+  fuselage.position.set(0, 0.25, 0.05);
+  g.add(fuselage);
 
-  // accent stripes: the rim light that makes the hull legible at 500 km/h
-  const stripeMat = new THREE.MeshStandardMaterial({ color: 0x0a0a12, emissive: col, emissiveIntensity: 3.4, metalness: 0.4, roughness: 0.4 });
-  for (const sx of [-1, 1]) {
-    const st = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.2, 3.0), stripeMat);
-    st.position.set(sx * 0.98, 0.26, -0.35);
-    st.rotation.y = sx * 0.12;
-    g.add(st);
+  const addBox = (w, h, d, x, y, z, mat = panelMat) => {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    mesh.position.set(x, y, z);
+    g.add(mesh);
+    return mesh;
+  };
+  addBox(1.3, 0.16, 4.8, 0, -0.02, 0.1, finMat);       // belly plate
+  addBox(0.55, 0.18, 4.6, 0, 0.34, 0.1);              // armoured spine
+  addBox(0.85, 0.12, 1.5, 0, 0.43, 1.25);             // nose deck
+  addBox(2.7, 0.18, 1.1, 0, 0.38, -1.72);             // rear engine deck
+  for (const side of [-1, 1]) {
+    const pod = addBox(0.42, 0.24, 2.35, side * 1.28, 0.25, -0.65);
+    pod.rotation.y = side * 0.12;
+    addBox(0.045, 0.035, 3.2, side * 0.46, 0.56, 0.1, finMat);
   }
 
-  // canopy
+  // Swept wings are a second extrusion, mirrored for the two sides. Their
+  // broad, thin profile is the main Blade Runner cruiser cue.
+  const wingShape = new THREE.Shape();
+  wingShape.moveTo(0.42, 1.25);
+  wingShape.lineTo(1.95, -0.55);
+  wingShape.lineTo(2.18, -1.75);
+  wingShape.lineTo(1.05, -2.15);
+  wingShape.lineTo(0.42, -0.85);
+  wingShape.closePath();
+  const wingGeo = new THREE.ExtrudeGeometry(wingShape, { depth: 0.12, bevelEnabled: true, bevelSize: 0.04, bevelThickness: 0.035, bevelSegments: 1 });
+  wingGeo.rotateX(-Math.PI / 2);
+  const stripeMat = new THREE.MeshStandardMaterial({ color: 0x0a0a12, emissive: col, emissiveIntensity: 2.2, metalness: 0.5, roughness: 0.35 });
+  for (const side of [-1, 1]) {
+    const wing = new THREE.Mesh(wingGeo, wingMat);
+    wing.rotation.y = Math.PI;
+    wing.scale.x = side;
+    wing.position.y = 0.04;
+    g.add(wing);
+    const stripe = addBox(0.08, 0.07, 2.7, side * 1.55, 0.25, -0.35, stripeMat);
+    stripe.rotation.y = side * 0.18;
+    const fin = addBox(0.12, 0.72, 1.35, side * 1.55, 0.55, -1.75, finMat);
+    fin.rotation.z = side * -0.32;
+    fin.rotation.y = side * 0.18;
+  }
+
+  // Elongated dark canopy, set into the spine rather than perched on top.
   const canopy = new THREE.Mesh(
-    new THREE.SphereGeometry(0.42, 14, 10),
-    new THREE.MeshStandardMaterial({ color: 0x0b1430, metalness: 0.9, roughness: 0.08, emissive: 0x2a4a9a, emissiveIntensity: 1.1 })
+    new THREE.SphereGeometry(0.5, 16, 10),
+    new THREE.MeshStandardMaterial({ color: 0x0b1430, metalness: 0.94, roughness: 0.08, emissive: 0x173a66, emissiveIntensity: 0.55 })
   );
-  canopy.scale.set(0.85, 0.52, 1.65);
-  canopy.position.set(0, 0.3, 0.75);
+  canopy.scale.set(0.68, 0.32, 1.9);
+  canopy.position.set(0, 0.60, 0.65);
+  displaySpaceStandard(canopy.material);
   g.add(canopy);
+  for (const side of [-1, 1]) addBox(0.06, 0.06, 2.5, side * 0.43, 0.62, 0.55, finMat);
 
-  // fins
-  const finMat = new THREE.MeshStandardMaterial({ color: 0x10131f, metalness: 0.8, roughness: 0.4 });
-  for (const sx of [-1, 1]) {
-    const fin = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.62, 1.15), finMat);
-    fin.position.set(sx * 1.02, 0.42, -1.75);
-    fin.rotation.z = sx * -0.28;
-    g.add(fin);
-  }
-
-  // engines
-  const engMat = new THREE.MeshStandardMaterial({ color: 0x0d0f18, metalness: 0.9, roughness: 0.35 });
+  // Separate engine nacelles and rings give the rear a mechanical, layered
+  // read instead of two flat circles stuck to the hull.
   const glowMat = new THREE.MeshBasicMaterial({ color: col, toneMapped: false });
   const engines = [];
   const glowTex = radialTexture();
-  for (const sx of [-1, 1]) {
-    const cyl = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.31, 1.35, 10), engMat);
-    cyl.rotation.x = Math.PI / 2;
-    cyl.position.set(sx * 0.72, 0.04, -1.8);
+  for (const side of [-1, 1]) {
+    const cyl = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.42, 2.0), engMat);
+    cyl.position.set(side * 1.25, 0.32, -1.65);
     g.add(cyl);
-    const disc = new THREE.Mesh(new THREE.CircleGeometry(0.23, 12), glowMat.clone());
-    disc.position.set(sx * 0.72, 0.04, -2.49);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.29, 0.055, 6, 16), panelMat);
+    ring.position.set(side * 1.25, 0.32, -2.68);
+    ring.scale.set(1.35, 0.65, 1);
+    g.add(ring);
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(0.19, 16), glowMat.clone());
+    disc.position.set(side * 1.25, 0.32, -2.74);
+    disc.scale.set(1.35, 0.65, 1);
     disc.rotation.y = Math.PI;
     g.add(disc);
-    const spr = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: col, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false, opacity: 0.9 }));
-    spr.scale.setScalar(1.5);
-    spr.position.set(sx * 0.72, 0.04, -2.6);
+    const spr = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: col, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false, opacity: 0.58 }));
+    spr.scale.setScalar(1.05);
+    spr.position.set(side * 1.25, 0.32, -2.80);
     g.add(spr);
-    engines.push({ disc, spr });
+    engines.push({ disc, spr, scale: 1.05 });
   }
+  // A smaller centre thruster completes the cruiser's rear engine cluster.
+  const centreCyl = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.32, 1.6), engMat);
+  centreCyl.position.set(0, 0.32, -2.0);
+  g.add(centreCyl);
+  const centreRing = new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.045, 6, 16), panelMat);
+  centreRing.position.set(0, 0.32, -2.82);
+  centreRing.scale.set(1.25, 0.55, 1);
+  g.add(centreRing);
+  const centreDisc = new THREE.Mesh(new THREE.CircleGeometry(0.14, 16), glowMat.clone());
+  centreDisc.position.set(0, 0.32, -2.88);
+  centreDisc.scale.set(1.25, 0.55, 1);
+  centreDisc.rotation.y = Math.PI;
+  g.add(centreDisc);
+  const centreSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: col, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false, opacity: 0.5 }));
+  centreSprite.scale.setScalar(0.8);
+  centreSprite.position.set(0, 0.32, -2.94);
+  g.add(centreSprite);
+  engines.push({ disc: centreDisc, spr: centreSprite, scale: 0.8 });
 
-  // brake light: rear strip that flares when the pilot brakes (readability
-  // for the fight ahead, and a visceral tell for the player's own hull)
   const brakeMat = new THREE.MeshBasicMaterial({ color: 0x33060a, toneMapped: false });
-  const brake = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.14, 0.1), brakeMat);
-  brake.position.set(0, 0.34, -2.32);
+  const brake = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.07, 0.1), brakeMat);
+  brake.position.set(0, 0.58, -2.72);
   g.add(brake);
 
-  // underglow
   const under = new THREE.Mesh(
-    new THREE.PlaneGeometry(3.1, 5.4),
-    new THREE.MeshBasicMaterial({ map: glowTex, color: col, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.5, toneMapped: false })
+    new THREE.PlaneGeometry(4.4, 6.4),
+    new THREE.MeshBasicMaterial({ map: glowTex, color: col, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.28, toneMapped: false })
   );
   under.rotation.x = -Math.PI / 2;
-  under.position.y = -0.42;
+  under.position.y = -0.28;
   g.add(under);
 
   if (withLight) {
-    const pl = new THREE.PointLight(col, 2.4, 18, 1.6);
-    pl.position.set(0, -0.6, 0);
+    const pl = new THREE.PointLight(col, 1.6, 16, 1.6);
+    pl.position.set(0, -0.25, 0);
     g.add(pl);
   }
 
-  // hover lift: the hull origin sits ON the ribbon, so without this offset the
-  // hull sinks half into the surface and the underglow plane is buried under it
   const inner = new THREE.Group();
-  inner.position.y = 0.55;
+  inner.position.y = 0.42;
   while (g.children.length) inner.add(g.children[0]);
   g.add(inner);
-  // hulls read ~2.3 m against the widened ribbon
-  g.scale.setScalar(0.95);
+  g.scale.setScalar(0.9);
 
   g.userData = { engines, under, brake, color: col };
   return g;
@@ -1416,7 +1513,7 @@ export class World {
   addSkid(ship) {
     if (!this.skid || !ship.grounded) return;
     const q = ship.worldQuat;
-    for (const sx of [-0.61, 0.61]) {
+    for (const sx of [-1.0, 1.0]) {
       const p = this._v1.set(sx, 0.06, -1.9).applyQuaternion(q).add(ship.worldPos).clone();
       this.skid.push({ p, q: q.clone(), life: 3.5, w: 0.5 + ship.drift * 0.5 });
     }
@@ -1429,6 +1526,10 @@ export class World {
       this.skid[i].life -= dt;
       if (this.skid[i].life <= 0) this.skid.splice(i, 1);
     }
+    const count = this.skid.length;
+    this.skidMesh.visible = count > 0;
+    this.skidMesh.geometry.setDrawRange(0, count * 6);
+    if (!count) return;
     const P = this.skidPos, A = this.skidA;
     for (let i = 0; i < N; i++) {
       const b = i * 4;
@@ -1650,6 +1751,7 @@ export class World {
       if (pr !== this._pr) {
         this._pr = pr;
         this.renderer.setPixelRatio(pr);
+        this.resize();
       }
     }
 
@@ -1658,6 +1760,14 @@ export class World {
       this.chunkFactory.updateUniforms(this.time, this._boostGlow, this.wallFlash);
     }
     if (this.chunkFactory) this.chunkFactory.updateLights(this.time, this.camera.position);
+    if (this.chunkFactory && !this._gridLightsBound) {
+      // The grid was built before the chunk factory existed, so give it the
+      // factory's live light pool rather than a second, permanently dark one.
+      for (const [name, uniform] of Object.entries(this.chunkFactory.lightU)) {
+        this.gridMesh.material.uniforms[name] = uniform;
+      }
+      this._gridLightsBound = true;
+    }
     if (this.chunkFactory && !this._shaftUBound) {
       // one shared beam array for city walls, street floor and grid alike
       this.chunkFactory.cityMat.uniforms.uShaft = this.shaftU.uShaft;
@@ -1698,19 +1808,22 @@ export class World {
       const ud = mesh.userData;
       for (const e of ud.engines) {
         e.disc.material.color.copy(ud.color).multiplyScalar(clamp(glow, 0.3, 2.4));
-        e.spr.material.opacity = clamp(0.35 + glow * 0.4, 0, 1);
-        e.spr.scale.setScalar(1.1 + glow * 0.5);
+        e.spr.material.opacity = clamp(0.22 + glow * 0.25, 0, 0.85);
+        const spriteScale = (e.scale || 1.0) * (0.85 + glow * 0.25);
+        e.spr.scale.set(spriteScale * 1.2, spriteScale * 0.65, 1);
       }
-      ud.under.material.opacity = ship.grounded ? 0.42 + 0.1 * Math.sin(this.time * 3 + ship._phase) : 0.12;
+      ud.under.material.opacity = ship.grounded ? 0.24 + 0.06 * Math.sin(this.time * 3 + ship._phase) : 0.08;
       if (ud.brake) {
         const b = ship.brakeGlow || 0;
-        ud.brake.material.color.setRGB(0.16 + b * 1.9, 0.02 + b * 0.1, 0.04 + b * 0.16);
+        ud.brake.material.color.setRGB(0.08 + b * 0.9, 0.01 + b * 0.04, 0.02 + b * 0.06);
       }
 
       // trails
       const fade = clamp((ship.speedNorm - 0.22) * 3, 0, 1) * (ship.boostActive ? 1.3 : 1);
       for (const t of ship._trails) {
-        const local = this._v2.set(t.e === 0 ? -0.61 : 0.61, 0.5, -2.17);
+        const showTrail = fade > 0.001;
+        t.mesh.visible = showTrail;
+        const local = this._v2.set(t.e === 0 ? -1.125 : 1.125, 0.67, -2.55);
         local.applyQuaternion(ship.worldQuat).add(ship.worldPos);
         if (t.hist.length === 0) {
           for (let i = 0; i < t.N; i++) t.hist.push(local.clone());
@@ -1718,13 +1831,14 @@ export class World {
           t.hist.unshift(local.clone());
           if (t.hist.length > t.N) t.hist.pop();
         }
-        this._updateTrail(t, fade, dt);
+        if (showTrail) this._updateTrail(t, fade, dt);
       }
     }
 
     // sparks
     {
       const p = this.sparkPos, v = this.sparkVel, life = this.sparkLife;
+      let active = 0;
       for (let i = 0; i < this.sparkN; i++) {
         if (life[i] <= 0) { p[i * 3 + 1] = -9999; continue; }
         life[i] -= dt;
@@ -1734,9 +1848,13 @@ export class World {
         p[i * 3 + 2] += v[i * 3 + 2] * dt;
         const f = clamp(life[i] * 2.2, 0, 1);
         this.sparkCol[i * 3] *= (0.92 + 0.08 * f);
+        if (life[i] > 0) active++;
       }
-      this.sparks.geometry.attributes.position.needsUpdate = true;
-      this.sparks.geometry.attributes.aColor.needsUpdate = true;
+      this.sparks.visible = active > 0;
+      if (active) {
+        this.sparks.geometry.attributes.position.needsUpdate = true;
+        this.sparks.geometry.attributes.aColor.needsUpdate = true;
+      }
     }
 
     this._updateSkid(dt);
@@ -1746,7 +1864,9 @@ export class World {
       const sn = player ? player.speedNorm : 0;
       const targetOp = clamp((sn - 0.45) * 1.7, 0, 0.65) + this.boostFlash * 0.3;
       this.speedLines.material.opacity = damp(this.speedLines.material.opacity, targetOp, 8, dt);
-      if (this.speedLines.material.opacity > 0.01 && player) {
+      const showLines = this.speedLines.material.opacity > 0.01 && !!player;
+      this.speedLines.visible = showLines;
+      if (showLines) {
         const fwd = this._v1.set(0, 0, 1).applyQuaternion(this.camera.quaternion);
         const upv = this._v2.set(0, 1, 0).applyQuaternion(this.camera.quaternion);
         const len = 3 + sn * 16 + this.boostFlash * 8;
@@ -1787,15 +1907,12 @@ export class World {
       m.position.z = camPos.z;
     }
     if (this.depthRT) {
-      const smats = [];
-      if (this.chunkFactory && this.chunkFactory.shaftMat) smats.push(this.chunkFactory.shaftMat);
-      if (smats.length) {
-        for (const m of smats) {
-          m.uniforms.uDepth.value = this.depthRT.depthTexture;
-          m.uniforms.uNear.value = this.camera.near;
-          m.uniforms.uFar.value = this.camera.far;
-          m.uniforms.uInvRes.value.set(1 / innerWidth, 1 / innerHeight);
-        }
+      const shaftMat = this.chunkFactory && this.chunkFactory.shaftMat;
+      if (shaftMat) {
+        shaftMat.uniforms.uDepth.value = this.depthRT.depthTexture;
+        shaftMat.uniforms.uNear.value = this.camera.near;
+        shaftMat.uniforms.uFar.value = this.camera.far;
+        shaftMat.uniforms.uInvRes.value.set(1 / this._renderW, 1 / this._renderH);
         // occluder-only depth pass so the beam march can stop at a tower face
         const cam = this.camera;
         const mask = cam.layers.mask;
@@ -1845,11 +1962,11 @@ export class World {
       const tx = this.camera.position.x - p.x, ty = this.camera.position.y - p.y, tz = this.camera.position.z - p.z;
       let sx = dy * tz - dz * ty, sy = dz * tx - dx * tz, sz = dx * ty - dy * tx;
       const sl = Math.hypot(sx, sy, sz) || 1;
-      const w = 0.17 * (1 - i / t.N) * (0.4 + fade);
+      const w = 0.10 * (1 - i / t.N) * (0.4 + fade);
       sx = (sx / sl) * w; sy = (sy / sl) * w; sz = (sz / sl) * w;
       posAttr.setXYZ(i * 2, p.x + sx, p.y + sy, p.z + sz);
       posAttr.setXYZ(i * 2 + 1, p.x - sx, p.y - sy, p.z - sz);
-      const a = Math.pow(1 - i / t.N, 1.6) * fade * 0.8;
+      const a = Math.pow(1 - i / t.N, 1.6) * fade * 0.5;
       aAttr.setX(i * 2, a);
       aAttr.setX(i * 2 + 1, a);
     }
@@ -1932,10 +2049,24 @@ export class World {
 
   resize() {
     const w = innerWidth, h = innerHeight;
-    this.renderer.setSize(w, h);
-    if (this.depthRT) this.depthRT.setSize(w, h);
     const pr = this.renderer.getPixelRatio();
-    for (const rt of [this._blurA, this._blurOut, this._blurPrev]) rt.setSize(w * pr, h * pr);
+    const rw = Math.max(1, Math.floor(w * pr));
+    const rh = Math.max(1, Math.floor(h * pr));
+    this._renderW = rw;
+    this._renderH = rh;
+    this.renderer.setSize(w, h);
+    if (this.depthRT) {
+      // RenderTarget.setSize() resizes color textures, but a separately
+      // assigned DepthTexture needs its image dimensions updated as well.
+      if (this.depthRT.depthTexture) {
+        this.depthRT.depthTexture.image.width = rw;
+        this.depthRT.depthTexture.image.height = rh;
+        this.depthRT.depthTexture.needsUpdate = true;
+      }
+      this.depthRT.setSize(rw, rh);
+      this.depthRT.dispose();
+    }
+    for (const rt of [this._blurA, this._blurOut, this._blurPrev]) rt.setSize(rw, rh);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
   }

@@ -24,6 +24,12 @@ body.idle { cursor: none; }
   display: block; font-size: 9px; font-weight: 700; font-style: normal;
   letter-spacing: 4px; color: #7fd4ff; margin-top: 3px;
 }
+#driveLink {
+  display: block; pointer-events: auto; margin-top: 6px;
+  font-size: 9px; font-weight: 700; font-style: normal; letter-spacing: 3px;
+  color: #7484b8; text-decoration: none;
+}
+#driveLink:hover { color: #7fd4ff; text-shadow: 0 0 10px rgba(0,234,255,0.5); }
 #driveDistrict {
   position: absolute; left: 24px; bottom: 26px;
   font-size: 13px; font-weight: 800; letter-spacing: 3px; color: #ffd000;
